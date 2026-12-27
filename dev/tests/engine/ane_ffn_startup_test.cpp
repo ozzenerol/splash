@@ -99,11 +99,11 @@ Timings m6() { return {{14.0 / 34, 40.527, 45.481}, {27.0 / 34, 17.917, 31.079},
 // One-step functions of `top` rows down to 512, at 0.8 of the GPU alone but for `top` and function 640, whose chunks
 // split from 553 rows.
 ChunkTimings timedChunks(double most, uint32_t top = AneFfn::kMaximumRows) {
-  const auto gpu = [](uint32_t rows) { return 5.0 + (rows - 512) * 15.0 / 1536; };
+  const auto gpu = [](uint32_t rows) { return 5.0 + (double(rows) - 512.0) * 15.0 / 1536.0; };
   ChunkTimings chunks;
-  chunks.gpu = {{{512, gpu(512)}, {2048, gpu(2048)}}};
-  for (uint32_t rows = top; rows >= 512; rows -= 128)
-    chunks.functions.push_back({rows == 512 ? 512 : rows - 127, rows,
+  chunks.gpu = {{{AneFfn::kMinimumRows, gpu(AneFfn::kMinimumRows)}, {2048, gpu(2048)}}};
+  for (uint32_t rows = top; rows >= AneFfn::kMinimumRows; rows -= 128)
+    chunks.functions.push_back({rows == AneFfn::kMinimumRows ? AneFfn::kMinimumRows : rows - 127, rows,
                                 rows == top ? most : rows == 640 ? 5.5 : 0.8 * gpu(rows)});
   return chunks;
 }
@@ -149,7 +149,7 @@ struct Fake {
   // One share's program holds functions to 2048 rows, both shares' to 1024.
   std::function<AneFfnPrepared(AneFfn::Shares, bool)> prepare = [](AneFfn::Shares shares, bool timed) {
     AneFfnPrepared prepared;
-    if (timed) prepared.chunks = shares.twoSteps ? timedChunks(8.0, AneFfn::kTwoStepRows) : timedChunks(15.5);
+    if (timed) prepared.chunks = shares.twoSteps ? timedChunks(6.0, AneFfn::kTwoStepRows) : timedChunks(15.5);
     prepared.error = 0.025;
     return prepared;
   };
@@ -446,7 +446,7 @@ void testRefusalIsArithmetic() {
 
 // A start that may split only decides: it leaves the split pending with the plan of the largest split.
 void testPending() {
-  const std::array<ChunkTimings::Gpu, 2> gpu{{{512, 5.0}, {2048, 20.0}}};
+  const std::array<ChunkTimings::Gpu, 2> gpu{{{AneFfn::kMinimumRows, 5.0}, {2048, 20.0}}};
   Fake fake;
   const uint32_t most = fake.largestUnits();
   require(most > 13 && fake.largestSplitContext() < contextWith(fake.bytes(13)),
@@ -515,7 +515,7 @@ void testAutomaticContext() {
   const AneFfnOutcome &outcome = ran.outcome();
   const uint32_t most = fake.largestUnits();
   require(outcome.kind == Kind::Split && fake.timings == 1 && fake.prepared == std::pair(8u, true) &&
-              fake.preparations == std::vector<Preparation>{{8, 0, 512, 0, true}} && fake.remembered &&
+              fake.preparations == std::vector<Preparation>{{8, 0, AneFfn::kMinimumRows, 0, true}} && fake.remembered &&
               fake.remembered->aneUnits == 8 && fake.remembered->minimumRows == 553 &&
               !fake.remembered->twoStepUnits && fake.remembered->gpu[1].milliseconds == 20.0 &&
               fake.recalled == most && fake.rememberedMost == most,
@@ -546,7 +546,7 @@ void testDeterministicContext() {
   };
   const auto slowChunks = [](AneFfn::Shares, bool) { return preparedSplit(true, 21.0); };
   const auto fails = [](AneFfn::Shares, bool) -> AneFfnPrepared { throw std::runtime_error("an evaluation failed"); };
-  const Calibration nine{9, 700, {{{512, 5.0}, {2048, 20.0}}}};
+  const Calibration nine{9, 700, {{{AneFfn::kMinimumRows, 5.0}, {2048, 20.0}}}};
   const uint32_t most = Fake{}.largestSplitContext();
   require(most && most < contextWith(Fake{}.bytes(1)), "the largest split holds no less context");
   struct Case {
@@ -804,11 +804,11 @@ void testTheMixerComesFromThePrefill() {
   Started started = start(fake);
   Finished finished = finish(fake, started, (18.990 + 10.0) * 64);
   require(finished.finished.outcome.kind == Kind::Split &&
-              fake.preparations == std::vector<Preparation>{{8, 4, 512, 1024, true}} && fake.remembered &&
+              fake.preparations == std::vector<Preparation>{{8, 4, AneFfn::kMinimumRows, AneFfn::kTwoStepRows, true}} && fake.remembered &&
               fake.remembered->aneUnits == 8 && fake.remembered->twoStepUnits == 4 &&
               near(fake.remembered->mixer, remembered(10.0)) &&
               has(finished.log, "Neural Engine FFN split at share 0.24 for chunks of 553 rows or more and 0.12 in two "
-                                "steps from 1024 rows: 8.0 ms per 1024-row FFN layer against 10.0 on the GPU alone; "
+                                "steps from 768 rows: 6.0 ms per 768-row FFN layer against 7.5 on the GPU alone; "
                                 "two steps ") &&
               has(finished.log, " ms per 2048-row layer by the fit against 29.0, 2.5% from the GPU alone"),
           "a prefill of a 10 ms mixer did not take two steps: " + text(fake.preparations) + finished.log);
@@ -816,7 +816,7 @@ void testTheMixerComesFromThePrefill() {
   started = start(fake);
   finished = finish(fake, started, (18.990 + 2.0) * 64);
   require(finished.finished.outcome.kind == Kind::Split &&
-              fake.preparations == std::vector<Preparation>{{8, 0, 512, 0, true}} && fake.remembered &&
+              fake.preparations == std::vector<Preparation>{{8, 0, AneFfn::kMinimumRows, 0, true}} && fake.remembered &&
               !fake.remembered->twoStepUnits && near(fake.remembered->mixer, remembered(2.0)) &&
               !has(finished.log, "two steps"),
           "a prefill of a 2 ms mixer took two steps: " + text(fake.preparations) + finished.log);
@@ -832,7 +832,7 @@ void testTheMixerComesFromThePrefill() {
   started = start(fake);
   finished = finish(fake, started, 18.990 * 64 / 2);
   require(finished.finished.outcome.kind == Kind::Split &&
-              fake.preparations == std::vector<Preparation>{{8, 0, 512, 0, true}} && fake.remembered &&
+              fake.preparations == std::vector<Preparation>{{8, 0, AneFfn::kMinimumRows, 0, true}} && fake.remembered &&
               fake.remembered->mixer == 0.0 && !fake.remembered->twoStepUnits,
           "a prefill shorter than its FFN layers was a mixer of less than none, or priced two steps as one: " +
               text(fake.preparations) + finished.log);
@@ -846,17 +846,17 @@ void testTwoStepsFromFixedRows() {
   fake.mixer = 10.0;
   Ran ran = run(fake);
   require(ran.outcome().kind == Kind::Split &&
-              fake.preparations == std::vector<Preparation>{{8, 13, 512, 1024, true}} && fake.remembered &&
+              fake.preparations == std::vector<Preparation>{{8, 13, AneFfn::kMinimumRows, AneFfn::kTwoStepRows, true}} && fake.remembered &&
               fake.remembered->aneUnits == 8 && fake.remembered->minimumRows == 553 &&
               fake.remembered->twoStepUnits == 13 && near(fake.remembered->mixer, remembered(10.0)) &&
-              fake.remembered->gpu[0].rows == 512 && fake.remembered->gpu[1].rows == 2048 &&
-              has(ran.log, "at share 0.24 for chunks of 553 rows or more and 0.38 in two steps from 1024 rows: "),
-          "two steps were not prepared and remembered from 1024 rows: " + text(fake.preparations) + ran.log);
+              fake.remembered->gpu[0].rows == AneFfn::kMinimumRows && fake.remembered->gpu[1].rows == 2048 &&
+              has(ran.log, "at share 0.24 for chunks of 553 rows or more and 0.38 in two steps from 768 rows: "),
+          "two steps were not prepared and remembered from 768 rows: " + text(fake.preparations) + ran.log);
   fake.preparations.clear();
   ran = run(fake);
   require(ran.outcome().kind == Kind::Split && fake.timings == 1 &&
-              fake.preparations == std::vector<Preparation>{{8, 13, 553, 1024, false}} &&
-              has(ran.log, "at share 0.24 for chunks of 553 rows or more and 0.38 in two steps from 1024 rows, 2.5% "
+              fake.preparations == std::vector<Preparation>{{8, 13, 553, AneFfn::kTwoStepRows, false}} &&
+              has(ran.log, "at share 0.24 for chunks of 553 rows or more and 0.38 in two steps from 768 rows, 2.5% "
                            "from the GPU alone on the Neural Engine's part (set up as calibrated before"),
           "a start did not set up the remembered two steps: " + text(fake.preparations) + ran.log);
   fake = {};
@@ -865,22 +865,22 @@ void testTwoStepsFromFixedRows() {
   fake.prepare = [](AneFfn::Shares shares, bool timed) {
     AneFfnPrepared prepared;
     if (timed) {
-      prepared.chunks = timedChunks(8.0, shares.twoSteps ? AneFfn::kTwoStepRows : AneFfn::kMaximumRows);
+      prepared.chunks = timedChunks(shares.twoSteps ? 6.0 : 8.0, shares.twoSteps ? AneFfn::kTwoStepRows : AneFfn::kMaximumRows);
       for (ChunkTimings::Function &function : prepared.chunks.functions)
-        if (function.rows <= 896) function.split = 2.0 * function.split;
+        if (function.rows <= 640) function.split = 2.0 * function.split;
     }
     return prepared;
   };
   ran = run(fake);
-  require(ran.outcome().kind == Kind::Split && fake.remembered && fake.remembered->minimumRows == 897 &&
+  require(ran.outcome().kind == Kind::Split && fake.remembered && fake.remembered->minimumRows == 641 &&
               fake.remembered->twoStepUnits == 13 &&
-              has(ran.log, "for chunks of 897 rows or more and 0.38 in two steps from 1024 rows"),
-          "one step's least rows of 897 moved two steps' rows: " + ran.log);
+              has(ran.log, "for chunks of 641 rows or more and 0.38 in two steps from 768 rows"),
+          "one step's least rows of 641 moved two steps' rows: " + ran.log);
   fake.preparations.clear();
   ran = run(fake);
   require(ran.outcome().kind == Kind::Split &&
-              fake.preparations == std::vector<Preparation>{{8, 13, 897, 1024, false}},
-          "a start did not set up two steps from 1024 rows beside one step from 897: " + text(fake.preparations));
+              fake.preparations == std::vector<Preparation>{{8, 13, 641, AneFfn::kTwoStepRows, false}},
+          "a start did not set up two steps from 768 rows beside one step from 641: " + text(fake.preparations));
 }
 
 // Two steps run only where the Neural Engine holds a command's evaluations in flight (AneFfn::fits): 64 layers, not 65.
@@ -893,7 +893,7 @@ void testTwoStepsOnlyWhereTheyFit() {
     const bool two = layers == 64;
     require(ran.outcome().kind == Kind::Split &&
                 fake.preparations ==
-                    std::vector<Preparation>{two ? Preparation{8, 4, 512, 1024, true} : Preparation{8, 0, 512, 0, true}} &&
+                    std::vector<Preparation>{two ? Preparation{8, 4, AneFfn::kMinimumRows, AneFfn::kTwoStepRows, true} : Preparation{8, 0, AneFfn::kMinimumRows, 0, true}} &&
                 fake.remembered && fake.remembered->twoStepUnits == (two ? 4u : 0u) &&
                 near(fake.remembered->mixer, remembered(10.0)) && has(ran.log, "two steps") == two,
             "a model of " + std::to_string(layers) + " layers took two steps " + (two ? "nowhere" : "") + ": " +
@@ -924,14 +924,14 @@ void testTwoStepsStandAlone() {
     AneFfnPrepared prepared;
     if (!timed) return prepared;
     if (shares.twoSteps) {
-      prepared.chunks = timedChunks(10.195, AneFfn::kTwoStepRows);
+      prepared.chunks = timedChunks(7.645, AneFfn::kTwoStepRows);
     } else {
       prepared.chunks = timedChunks(15.5);
       prepared.chunks.functions[8].split = 10.195;
     }
     return prepared;
   };
-  const auto splitsNone = [](AneFfn::Shares, bool timed) { return preparedSplit(timed, 11.0, AneFfn::kTwoStepRows); };
+  const auto splitsNone = [](AneFfn::Shares, bool timed) { return preparedSplit(timed, 8.5, AneFfn::kTwoStepRows); };
   for (const bool none : {false, true}) {
     Fake fake;
     fake.mixer = 10.0;
@@ -942,21 +942,21 @@ void testTwoStepsStandAlone() {
         prepared.error = 0.025;
         return prepared;
       };
-    const std::string form = none ? "none of whose one-step chunks splits" : "whose one step splits from 1024 rows";
+    const std::string form = none ? "none of whose one-step chunks splits" : "whose one step splits from 768 rows";
     Ran ran = run(fake);
     require(ran.outcome().kind == Kind::Split &&
-                fake.preparations == std::vector<Preparation>{{8, 4, 512, 1024, true}} && fake.remembered &&
+                fake.preparations == std::vector<Preparation>{{8, 4, AneFfn::kMinimumRows, AneFfn::kTwoStepRows, true}} && fake.remembered &&
                 fake.remembered->aneUnits == 8 && !fake.remembered->minimumRows &&
                 fake.remembered->twoStepUnits == 4 && near(fake.remembered->mixer, remembered(10.0)) &&
-                has(ran.log, std::string("Neural Engine FFN split at share 0.12 in two steps from 1024 rows: ") +
-                                 (none ? "11.0" : "10.2") + " ms per 1024-row FFN layer against 10.0 on the GPU "
+                has(ran.log, std::string("Neural Engine FFN split at share 0.12 in two steps from 768 rows: ") +
+                                 (none ? "8.5" : "7.6") + " ms per 768-row FFN layer against 7.5 on the GPU "
                                                             "alone; two steps "),
             "a split of both shares " + form + " did not serve two steps alone: " + text(fake.preparations) + ran.log);
     fake.preparations.clear();
     ran = run(fake);
     require(ran.outcome().kind == Kind::Split && fake.timings == 1 &&
-                fake.preparations == std::vector<Preparation>{{8, 4, 0, 1024, false}} &&
-                has(ran.log, "Neural Engine FFN split at share 0.12 in two steps from 1024 rows, 2.5% from the GPU "
+                fake.preparations == std::vector<Preparation>{{8, 4, 0, AneFfn::kTwoStepRows, false}} &&
+                has(ran.log, "Neural Engine FFN split at share 0.12 in two steps from 768 rows, 2.5% from the GPU "
                              "alone on the Neural Engine's part (set up as calibrated before"),
             "a start did not set up the remembered two steps alone: " + text(fake.preparations) + ran.log);
     fake.mixer = 5.0;
@@ -976,7 +976,7 @@ void testTwoStepsStandAlone() {
                 fake.preparations.front().oneStep == fake.preparations.front().twoSteps && fake.remembered &&
                 fake.remembered->aneUnits == fake.preparations.front().twoSteps && !fake.remembered->minimumRows &&
                 fake.remembered->twoStepUnits == fake.preparations.front().twoSteps &&
-                has(ran.log, " in two steps from 1024 rows: 11.0 ms per 1024-row FFN layer"),
+                has(ran.log, " in two steps from 768 rows: 8.5 ms per 768-row FFN layer"),
             "a split whose one-step fit chose no units did not serve two steps alone: " + text(fake.preparations) +
                 ran.log);
   }
@@ -985,7 +985,7 @@ void testTwoStepsStandAlone() {
   Ran ran = run(fake);
   require(ran.outcome().kind == Kind::NoGain && !fake.remembered &&
               has(ran.log, "The GPU runs the prefill FFN alone: no chunk of the Neural Engine split beats it by "
-                           "enough, 11.0 ms per 1024-row FFN layer against 10.0 on the GPU alone (calibrated in "),
+                           "enough, 8.5 ms per 768-row FFN layer against 7.5 on the GPU alone (calibrated in "),
           "a split that gains in neither kind split: " + ran.log);
   fake = {};
   fake.layers = 65;
@@ -994,7 +994,7 @@ void testTwoStepsStandAlone() {
   ran = run(fake);
   require(ran.outcome().kind == Kind::Split && fake.remembered && fake.remembered->minimumRows == 1024 &&
               !fake.remembered->twoStepUnits && has(ran.log, "for chunks of 1024 rows or more: "),
-          "a split of one share did not take chunks from 1024 rows: " + ran.log);
+          "a split of one share did not take chunks from 768 rows: " + ran.log);
 }
 
 // The chosen units' full chunk, timed on the fit's layers, refits the bandwidth; the refitted split serves where it
@@ -1006,7 +1006,7 @@ void testRefitMovesTheChoice() {
   };
   Ran ran = run(fake);
   require(ran.outcome().kind == Kind::Split && fake.timings == 1 && fake.timedUnits == std::vector{6u} &&
-              fake.preparations == std::vector<Preparation>{{6, 0, 512, 0, true}, {7, 0, 512, 0, true}} &&
+              fake.preparations == std::vector<Preparation>{{6, 0, AneFfn::kMinimumRows, 0, true}, {7, 0, AneFfn::kMinimumRows, 0, true}} &&
               fake.remembered && fake.remembered->aneUnits == 7 && fake.remembered->minimumRows == 553 &&
               has(ran.log, "Neural Engine FFN split at share 0.21 for chunks of 553 rows or more: 13.6 ms per "
                            "2048-row FFN layer against 20.0 on the GPU alone"),
@@ -1017,7 +1017,7 @@ void testRefitMovesTheChoice() {
   ran = run(fake);
   require(ran.outcome().kind == Kind::Split &&
               fake.preparations ==
-                  std::vector<Preparation>{{6, 0, 512, 0, true}, {7, 0, 512, 0, true}, {6, 0, 512, 0, false}} &&
+                  std::vector<Preparation>{{6, 0, AneFfn::kMinimumRows, 0, true}, {7, 0, AneFfn::kMinimumRows, 0, true}, {6, 0, AneFfn::kMinimumRows, 0, false}} &&
               fake.prepared == std::pair(6u, false) && fake.remembered && fake.remembered->aneUnits == 6 &&
               fake.remembered->minimumRows == 553 &&
               has(ran.log, "Neural Engine FFN split at share 0.18 for chunks of 553 rows or more: 13.8 ms per "
@@ -1068,21 +1068,21 @@ void testTheRefitKeepsBothShares() {
     fake.prepare = [=](AneFfn::Shares shares, bool timed) {
       AneFfnPrepared prepared;
       if (timed) {
-        prepared.chunks = timedChunks(shares.oneStep == 6 ? 8.0 : 7.9, AneFfn::kTwoStepRows);
-        // Splits chunks from 603 rows, not 553.
-        if (slower && shares.oneStep == 7) prepared.chunks.functions[3].split = 6.0;
+        prepared.chunks = timedChunks(shares.oneStep == 6 ? 6.0 : 5.9, AneFfn::kTwoStepRows);
+        // Splits chunks from 603 rows, not 553 (function 640 is index 1 when top=768).
+        if (slower && shares.oneStep == 7) prepared.chunks.functions[1].split = 6.0;
       }
       prepared.error = 0.025;
       return prepared;
     };
     const Ran ran = run(fake);
-    std::vector<Preparation> expected{{6, 11, 512, 1024, true}, {7, 11, 512, 1024, true}};
-    if (slower) expected.push_back({6, 11, 512, 1024, false});
+    std::vector<Preparation> expected{{6, 11, AneFfn::kMinimumRows, AneFfn::kTwoStepRows, true}, {7, 11, AneFfn::kMinimumRows, AneFfn::kTwoStepRows, true}};
+    if (slower) expected.push_back({6, 11, AneFfn::kMinimumRows, AneFfn::kTwoStepRows, false});
     require(ran.outcome().kind == Kind::Split && fake.preparations == expected && fake.remembered &&
                 fake.remembered->aneUnits == (slower ? 6u : 7u) && fake.remembered->twoStepUnits == 11 &&
                 fake.remembered->minimumRows == 553 &&
                 has(ran.log, std::string("at share ") + (slower ? "0.18" : "0.21") +
-                                 " for chunks of 553 rows or more and 0.32 in two steps from 1024 rows: "),
+                                 " for chunks of 553 rows or more and 0.32 in two steps from 768 rows: "),
             std::string("the refit's ") + (slower ? "first split" : "candidate") +
                 " was not prepared at both shares: " + text(fake.preparations) + ran.log);
   }
@@ -1099,7 +1099,7 @@ void testARefittedSplitThatFailsKeepsTheFirst() {
   const Ran ran = run(fake);
   require(ran.outcome().kind == Kind::Split &&
               fake.preparations ==
-                  std::vector<Preparation>{{6, 0, 512, 0, true}, {7, 0, 512, 0, true}, {6, 0, 512, 0, false}} &&
+                  std::vector<Preparation>{{6, 0, AneFfn::kMinimumRows, 0, true}, {7, 0, AneFfn::kMinimumRows, 0, true}, {6, 0, AneFfn::kMinimumRows, 0, false}} &&
               fake.prepared == std::pair(6u, false) && fake.remembered && fake.remembered->aneUnits == 6 &&
               fake.remembered->minimumRows == 553 &&
               has(ran.log, "refitted share was not prepared (the Neural Engine refused the program of 7 units); "
@@ -1209,7 +1209,7 @@ void testARefusedSplitIsNotCalibratedInALoop() {
 
 // A split that serves clears the refusals its record counts.
 void testRefusalsCountInARow() {
-  const std::array<ChunkTimings::Gpu, 2> gpu{{{512, 5.0}, {2048, 20.0}}};
+  const std::array<ChunkTimings::Gpu, 2> gpu{{{AneFfn::kMinimumRows, 5.0}, {2048, 20.0}}};
   Fake fake;
   fake.stored = Calibration{9, 700, gpu};
   fake.prepare = [](AneFfn::Shares shares, bool timed) -> AneFfnPrepared {
@@ -1255,7 +1255,7 @@ void testRefusalsCountInARow() {
 
 // A failure other than a refusal, as an arena refused under memory pressure, keeps the calibration.
 void testAFailureThatIsNotARefusalKeepsTheCalibration() {
-  const std::array<ChunkTimings::Gpu, 2> gpu{{{512, 5.0}, {2048, 20.0}}};
+  const std::array<ChunkTimings::Gpu, 2> gpu{{{AneFfn::kMinimumRows, 5.0}, {2048, 20.0}}};
   Fake fake;
   fake.stored = Calibration{9, 700, gpu};
   fake.prepare = [](AneFfn::Shares, bool) -> AneFfnPrepared {
@@ -1275,7 +1275,7 @@ void testAFailureThatIsNotARefusalKeepsTheCalibration() {
 
 // A remembered split is prepared untimed; a record the plan or the rows do not hold is calibrated again.
 void testRemembered() {
-  const std::array<ChunkTimings::Gpu, 2> gpu{{{512, 5.0}, {2048, 20.0}}};
+  const std::array<ChunkTimings::Gpu, 2> gpu{{{AneFfn::kMinimumRows, 5.0}, {2048, 20.0}}};
   Fake fake;
   fake.stored = Calibration{9, 700, gpu};
   const Started started = start(fake);
@@ -1289,7 +1289,7 @@ void testRemembered() {
                                 "GPU alone on the Neural Engine's part (set up as calibrated before"),
           "the remembered calibration was not taken: " + finished.log);
   // Of both kinds, and at the edges of the rows a record may hold.
-  for (const Calibration &record : {Calibration{9, 700, gpu, 0, 4, 2.0}, Calibration{9, 1023, gpu, 0, 4, 2.0},
+  for (const Calibration &record : {Calibration{9, 700, gpu, 0, 4, 2.0}, Calibration{9, AneFfn::kTwoStepRows - 1, gpu, 0, 4, 2.0},
                                     Calibration{9, AneFfn::kMaximumRows, gpu}}) {
     fake = {};
     fake.stored = record;
@@ -1299,7 +1299,7 @@ void testRemembered() {
                     std::vector<Preparation>{{9, record.twoStepUnits, record.minimumRows,
                                               record.twoStepUnits ? AneFfn::kTwoStepRows : 0, false}} &&
                 has(ran.log, "for chunks of " + std::to_string(record.minimumRows) + " rows or more" +
-                                 (record.twoStepUnits ? " and 0.12 in two steps from 1024 rows, " : ", ")),
+                                 (record.twoStepUnits ? " and 0.12 in two steps from 768 rows, " : ", ")),
             "the remembered calibration " + record.text() + " was not taken: " + text(fake.preparations) + ran.log);
   }
   fake = {};
@@ -1307,7 +1307,7 @@ void testRemembered() {
   Ran alone = run(fake);
   require(alone.outcome().kind == Kind::Split && !fake.timings && !fake.remembered &&
               fake.preparations == std::vector<Preparation>{{9, 4, 0, AneFfn::kTwoStepRows, false}} &&
-              has(alone.log, "at share 0.12 in two steps from 1024 rows, 2.5% from the GPU alone"),
+              has(alone.log, "at share 0.12 in two steps from 768 rows, 2.5% from the GPU alone"),
           "the remembered two steps alone were not taken: " + text(fake.preparations) + alone.log);
   fake = {};
   fake.stored = Calibration{.refusals = Calibration::kRefusals};
@@ -1337,20 +1337,20 @@ void testGivenShare() {
   Fake fake;
   Started started = start(fake, {.given = AneFfnSetting::Given{0.2}});
   require(started.start.outcome.kind == Kind::Split && !fake.timings && fake.prepared == std::pair(7u, false) &&
-              fake.preparations == std::vector<Preparation>{{7, 7, 512, 1024, false}} && !fake.recalled &&
+              fake.preparations == std::vector<Preparation>{{7, 7, AneFfn::kMinimumRows, AneFfn::kTwoStepRows, false}} && !fake.recalled &&
               !fake.remembered && started.start.plan && started.start.plan->breakdown().aneFfnBytes == fake.bytes(7) &&
               settingUpFirst(started.log) &&
-              has(started.log, "Neural Engine FFN split at the given share 0.21 for chunks of 512 rows or more and "
-                               "0.21 in two steps from 1024 rows, 2.5% from the GPU alone on the Neural Engine's part"),
+              has(started.log, "Neural Engine FFN split at the given share 0.21 for chunks of 384 rows or more and "
+                               "0.21 in two steps from 768 rows, 2.5% from the GPU alone on the Neural Engine's part"),
           "the given share did not run as given: " + text(fake.preparations) + started.log);
   // Two steps from 1,024 rows whatever the given least rows.
-  for (const uint32_t rows : {512u, 832u, 1023u}) {
+  for (const uint32_t rows : {AneFfn::kMinimumRows, AneFfn::kMinimumRows + 128, AneFfn::kTwoStepRows - 1}) {
     fake.preparations.clear();
     started = start(fake, {.given = AneFfnSetting::Given{0.2, rows}});
     require(started.start.outcome.kind == Kind::Split &&
-                fake.preparations == std::vector<Preparation>{{7, 7, rows, 1024, false}} &&
+                fake.preparations == std::vector<Preparation>{{7, 7, rows, AneFfn::kTwoStepRows, false}} &&
                 has(started.log, "at the given share 0.21 for chunks of " + std::to_string(rows) +
-                                     " rows or more and 0.21 in two steps from 1024 rows,"),
+                                     " rows or more and 0.21 in two steps from 768 rows,"),
             "the given least chunk did not run as given: " + text(fake.preparations) + started.log);
   }
   for (const AneFfnSetting::Given given :
@@ -1362,7 +1362,7 @@ void testGivenShare() {
   // 65 layers run one step alone.
   fake = {};
   fake.layers = 65;
-  for (const uint32_t rows : {512u, 1024u, AneFfn::kMaximumRows}) {
+  for (const uint32_t rows : {AneFfn::kMinimumRows, AneFfn::kTwoStepRows, AneFfn::kMaximumRows}) {
     fake.preparations.clear();
     started = start(fake, {.given = AneFfnSetting::Given{0.2, rows}});
     require(started.start.outcome.kind == Kind::Split &&
@@ -1389,7 +1389,7 @@ void testGivenShare() {
 // A calibration whose mixer reads more than a tenth longer than this start's was taken on a busier Mac, and is taken
 // again.
 void testABusierCalibrationIsTakenAgain() {
-  const Calibration underLoad{13, 1798, {{{512, 9.5659375}, {2048, 36.9545938}}}, 0, 0, 23.8388789};
+  const Calibration underLoad{13, 1798, {{{AneFfn::kMinimumRows, 9.5659375}, {2048, 36.9545938}}}, 0, 0, 23.8388789};
   const auto prefill = [&](const Fake &fake, double mixer) { return (underLoad.gpu[1].milliseconds + mixer) * fake.layers; };
   const auto recalled = [&](double mixer) {
     struct Result {
@@ -1440,12 +1440,12 @@ void testABusierCalibrationIsTakenAgain() {
 // --recalibrate-ane reads no record, and counts refusals from none.
 void testRecalibrate() {
   for (const Calibration &record :
-       {Calibration{9, 700, {{{512, 5.0}, {2048, 20.0}}}}, Calibration{.refusals = Calibration::kRefusals}}) {
+       {Calibration{9, 700, {{{AneFfn::kMinimumRows, 5.0}, {2048, 20.0}}}}, Calibration{.refusals = Calibration::kRefusals}}) {
     Fake fake;
     fake.stored = record;
     const Ran ran = run(fake, {.recalibrate = true});
     require(!fake.recalled && !ran.started.start.calibration && ran.outcome().kind == Kind::Split &&
-                fake.timings == 1 && fake.preparations == std::vector<Preparation>{{8, 0, 512, 0, true}} &&
+                fake.timings == 1 && fake.preparations == std::vector<Preparation>{{8, 0, AneFfn::kMinimumRows, 0, true}} &&
                 fake.stored && fake.stored->aneUnits == 8 && fake.stored->minimumRows == 553 &&
                 !fake.stored->refusals && has(ran.log, "(calibrated in "),
             "a start told to calibrate again took the record " + record.text() + ": " + ran.log);
@@ -1490,27 +1490,27 @@ void testASplitPastTheLimitTakesTheUnitsWithin() {
   require(m6Mac.largestUnits() == 33, "the plan does not hold 33 units");
   Ran ran = run(m6Mac);
   require(ran.outcome().kind == Kind::Split &&
-              m6Mac.preparations == std::vector<Preparation>{{26, 33, 512, 1024, true}} && m6Mac.remembered &&
+              m6Mac.preparations == std::vector<Preparation>{{26, 33, AneFfn::kMinimumRows, AneFfn::kTwoStepRows, true}} && m6Mac.remembered &&
               m6Mac.remembered->aneUnits == 26 && m6Mac.remembered->twoStepUnits == 33 && !has(ran.log, "refused") &&
-              has(ran.log, "at share 0.76 for chunks of 553 rows or more and 0.97 in two steps from 1024 rows: "),
+              has(ran.log, "at share 0.76 for chunks of 553 rows or more and 0.97 in two steps from 768 rows: "),
           "the M6 did not serve the 33 units of two steps its timings choose: " + text(m6Mac.preparations) + ran.log);
   Fake limited = mac(true);
   ran = run(limited);
   const Preparation served = limited.preparations.back();
   require(ran.outcome().kind == Kind::Split &&
               limited.preparations ==
-                  std::vector<Preparation>{{26, 33, 512, 1024, true}, {26, 32, 512, 1024, true}} &&
+                  std::vector<Preparation>{{26, 33, AneFfn::kMinimumRows, AneFfn::kTwoStepRows, true}, {26, 32, AneFfn::kMinimumRows, AneFfn::kTwoStepRows, true}} &&
               limited.remembered && limited.remembered->aneUnits == 26 && limited.remembered->twoStepUnits == 32 &&
               !limited.remembered->refusals && has(ran.log, kLimited) &&
               ran.log.find(kLimited) == ran.log.rfind(kLimited) &&
-              has(ran.log, "at share 0.76 for chunks of 553 rows or more and 0.94 in two steps from 1024 rows: "),
+              has(ran.log, "at share 0.76 for chunks of 553 rows or more and 0.94 in two steps from 768 rows: "),
           "a split refused past the limit did not serve the units within it: " + text(limited.preparations) + ran.log);
   // A later start whose prefill reads the record's mixer.
   limited.preparations.clear();
   limited.mixer = limited.remembered->mixer;
   ran = run(limited);
   require(ran.outcome().kind == Kind::Split && limited.timings == 1 &&
-              limited.preparations == std::vector<Preparation>{{26, 32, 553, 1024, false}} && !has(ran.log, "refused"),
+              limited.preparations == std::vector<Preparation>{{26, 32, 553, AneFfn::kTwoStepRows, false}} && !has(ran.log, "refused"),
           "the start after it did not prepare the remembered units within the limit: " + text(limited.preparations) +
               ran.log);
   for (const Preparation &preparation : {served, limited.preparations.back()})
@@ -1528,7 +1528,7 @@ void testASplitPastTheLimitTakesTheUnitsWithin() {
     require(ran.outcome().kind == Kind::Unavailable && refusing.stored && !refusing.stored->aneUnits &&
                 refusing.stored->refusals == 1 && has(ran.log, "the next start calibrates again") &&
                 (past ? refusing.preparations ==
-                            std::vector<Preparation>{{26, 33, 512, 1024, true}, {26, 32, 512, 1024, true}} &&
+                            std::vector<Preparation>{{26, 33, AneFfn::kMinimumRows, AneFfn::kTwoStepRows, true}, {26, 32, AneFfn::kMinimumRows, AneFfn::kTwoStepRows, true}} &&
                             has(ran.log, kLimited)
                       : refusing.preparations.size() == 1 && two <= 32 && !has(ran.log, kLimited)),
             "a split refused within the limit did not count as a refusal: " + text(refusing.preparations) + ran.log);
@@ -1547,7 +1547,7 @@ void testARefitPastTheLimitTakesTheUnitsWithin() {
     const uint32_t units = limited ? 32 : 33;
     require(ran.outcome().kind == Kind::Split &&
                 fake.timedUnits == (limited ? std::vector<uint32_t>{33, 32} : std::vector<uint32_t>{33}) &&
-                fake.preparations == std::vector<Preparation>{{units, 0, 512, 0, true}} && fake.remembered &&
+                fake.preparations == std::vector<Preparation>{{units, 0, AneFfn::kMinimumRows, 0, true}} && fake.remembered &&
                 fake.remembered->aneUnits == units && !fake.remembered->refusals &&
                 has(ran.log, kLimited) == limited && ran.log.find(kLimited) == ran.log.rfind(kLimited),
             std::string("a one-step choice of 33 units was not served at ") + std::to_string(units) + ": " +
@@ -1563,14 +1563,14 @@ void testAGivenSharePastTheLimitTakesTheUnitsWithin() {
     if (limited) limitCompiler(fake);
     const Started started = start(fake, {.given = AneFfnSetting::Given{0.99}});
     const std::vector<Preparation> expected =
-        limited ? std::vector<Preparation>{{33, 33, 512, 1024, false}, {32, 32, 512, 1024, false}}
-                : std::vector<Preparation>{{33, 33, 512, 1024, false}};
+        limited ? std::vector<Preparation>{{33, 33, AneFfn::kMinimumRows, AneFfn::kTwoStepRows, false}, {32, 32, AneFfn::kMinimumRows, AneFfn::kTwoStepRows, false}}
+                : std::vector<Preparation>{{33, 33, AneFfn::kMinimumRows, AneFfn::kTwoStepRows, false}};
     const std::string share = limited ? "0.94" : "0.97";
     require(started.start.outcome.kind == Kind::Split && fake.preparations == expected && started.start.plan &&
                 started.start.plan->breakdown().aneFfnBytes == fake.bytes(33) &&
                 has(started.log, kLimited) == limited &&
-                has(started.log, "at the given share " + share + " for chunks of 512 rows or more and " + share +
-                                     " in two steps from 1024 rows"),
+                has(started.log, "at the given share " + share + " for chunks of 384 rows or more and " + share +
+                                     " in two steps from 768 rows"),
             "a given share of 33 units did not run within the limit: " + text(fake.preparations) + started.log);
   }
 }

@@ -28,7 +28,7 @@ class Measurement;
 class AneFfn final {
 public:
   // The program has a function every kProgramStep rows; a step runs on the smallest that holds it.
-  static constexpr uint32_t kProgramStep = 128, kMinimumRows = 512, kMaximumRows = SPLASH_PREFILL_TOKEN_BUDGET;
+  static constexpr uint32_t kProgramStep = 128, kMinimumRows = 384, kMaximumRows = SPLASH_PREFILL_TOKEN_BUDGET;
   static_assert(kMaximumRows >= kMinimumRows && (kMaximumRows - kMinimumRows) % kProgramStep == 0,
                 "the functions cover the chunks the split takes");
   // The least rows of a command run in two steps, so that each half fills the least function.

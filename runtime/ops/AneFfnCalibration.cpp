@@ -18,7 +18,7 @@ constexpr double kMinimumGain = 0.05;
 // How much longer than the GPU's alone a chunk's split layer may take: about the spread of its timings.
 constexpr double kChunkNoise = 0.02;
 // Renumbered when a Calibration's fields change.
-constexpr std::string_view kCalibrationTag = "ane-ffn-calibration-4";
+constexpr std::string_view kCalibrationTag = "ane-ffn-calibration-4-m384";
 
 // Infinite where no function holds `rows` rows.
 double functionLayer(const ChunkTimings &timings, uint32_t rows) {

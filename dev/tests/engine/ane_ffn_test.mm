@@ -628,33 +628,40 @@ void split(MetalBackend &backend, const Linear &linear, const Model &model, cons
 
   // The split leaves smaller commands to the GPU, and refuses least rows that no function holds.
   {
+    const uint32_t raised = AneFfn::kMinimumRows + AneFfn::kProgramStep;
     const std::unique_ptr<AneFfn> oneStep = splitOf(backend, model, {kAneUnits, 0}, kOneStep);
-    oneStep->setRows({640, 0});
-    if (oneStep->minimumRows() != 640 || oneStep->splits(639) || !oneStep->splits(640) ||
+    oneStep->setRows({raised, 0});
+    if (oneStep->minimumRows() != raised || oneStep->splits(raised - 1) || !oneStep->splits(raised) ||
         oneStep->firstStepRows(2048) != 2048)
-      fail(model.name + ": least rows of 640 took other commands than those of 640 rows or more in one step");
+      fail(model.name + ": least rows of " + std::to_string(raised) + " took other commands than those of " +
+           std::to_string(raised) + " rows or more in one step");
     using Rows = AneFfn::Rows;
-    for (const Rows rows :
-         {Rows{AneFfn::kMinimumRows - 1, 0}, Rows{AneFfn::kMaximumRows + 1, 0}, Rows{0, 0}, Rows{256, 1024}})
+    for (const Rows rows : {Rows{AneFfn::kMinimumRows - 1, 0}, Rows{AneFfn::kMaximumRows + 1, 0}, Rows{0, 0},
+                            Rows{AneFfn::kMinimumRows / 2, AneFfn::kTwoStepRows}})
       test::rejects([&] { oneStep->setRows(rows); }, "no function of",
                     model.name + ": rows " + std::to_string(rows.oneStep) + "/" + std::to_string(rows.twoSteps) +
                         " were taken");
-    if (split->steps(1023) != AneFfn::Steps::One || split->steps(1024) != AneFfn::Steps::Two ||
-        split->firstStepRows(1023) != 1023)
-      fail(model.name + ": commands from 1,024 rows did not run in two steps, or those below in one");
-    for (const AneFfn::Rows rows : {AneFfn::Rows{AneFfn::kMinimumRows, 1152}, AneFfn::Rows{AneFfn::kMinimumRows, 896},
-                                    AneFfn::Rows{AneFfn::kMinimumRows, 511}, AneFfn::Rows{1024, 1024}})
+    if (split->steps(AneFfn::kTwoStepRows - 1) != AneFfn::Steps::One ||
+        split->steps(AneFfn::kTwoStepRows) != AneFfn::Steps::Two ||
+        split->firstStepRows(AneFfn::kTwoStepRows - 1) != AneFfn::kTwoStepRows - 1)
+      fail(model.name + ": commands from kTwoStepRows did not run in two steps, or those below in one");
+    for (const AneFfn::Rows rows :
+         {AneFfn::Rows{AneFfn::kMinimumRows, AneFfn::kTwoStepRows + AneFfn::kProgramStep},
+          AneFfn::Rows{AneFfn::kMinimumRows, AneFfn::kTwoStepRows - AneFfn::kProgramStep},
+          AneFfn::Rows{AneFfn::kMinimumRows, AneFfn::kMinimumRows - 1},
+          AneFfn::Rows{AneFfn::kTwoStepRows, AneFfn::kTwoStepRows}})
       test::rejects([&] { split->setRows(rows); }, "no function of",
                     model.name + ": rows no function of its program holds were taken");
-    split->setRows({640, AneFfn::kTwoStepRows});
-    if (split->minimumRows() != 640 || split->splits(639) || split->steps(1023) != AneFfn::Steps::One)
-      fail(model.name + ": least rows of 640 beside two steps took other commands than those of 640 rows or more");
+    split->setRows({raised, AneFfn::kTwoStepRows});
+    if (split->minimumRows() != raised || split->splits(raised - 1) ||
+        split->steps(AneFfn::kTwoStepRows - 1) != AneFfn::Steps::One)
+      fail(model.name + ": least rows beside two steps took other commands than expected");
     split->setRows({0, AneFfn::kTwoStepRows});
     if (split->minimumRows() != AneFfn::kTwoStepRows || split->splits(AneFfn::kTwoStepRows - 1) ||
         !split->splits(AneFfn::kTwoStepRows) || !split->splits(AneFfn::kMaximumRows) ||
         split->firstStepRows(AneFfn::kTwoStepRows) != AneFfn::kMinimumRows ||
         split->firstStepRows(AneFfn::kMaximumRows) != AneFfn::kMaximumRows / 2)
-      fail(model.name + ": two steps alone took other commands than those of 1,024 rows or more in two steps");
+      fail(model.name + ": two steps alone took other commands than those of kTwoStepRows or more in two steps");
     for (const uint32_t rows : {AneFfn::kTwoStepRows - 1, AneFfn::kTwoStepRows, AneFfn::kMaximumRows}) {
       const Forward expected = forward(backend, linear, model, nullptr, chunk, rows);
       const Forward got = forward(backend, linear, model, split.get(), chunk, rows);
@@ -698,8 +705,9 @@ void split(MetalBackend &backend, const Linear &linear, const Model &model, cons
 void pipelined(MetalBackend &backend, const Linear &linear, const Model &model, const Chunk &chunk) {
   const std::unique_ptr<AneFfn> two = splitOf(backend, model), one = splitOf(backend, model, {kAneUnits, 0}, kOneStep);
   if (two->firstStepRows(AneFfn::kMaximumRows) != AneFfn::kMaximumRows / 2 || two->firstStepRows(1100) != 550 ||
-      two->firstStepRows(1023) != 1023 || two->firstStepRows(1024) != 512)
-    fail(model.name + ": the split's first steps are not the halves of commands of 1,024 rows or more");
+      two->firstStepRows(AneFfn::kTwoStepRows - 1) != AneFfn::kTwoStepRows - 1 ||
+      two->firstStepRows(AneFfn::kTwoStepRows) != AneFfn::kMinimumRows)
+    fail(model.name + ": the split's first steps are not the halves of commands of kTwoStepRows or more");
   fillRows(chunk, AneFfn::kMaximumRows, [](uint64_t) { return 1.0f; });
   for (const uint32_t rows : {AneFfn::kMaximumRows, 1100u, 2 * AneFfn::kMinimumRows}) {
     const uint32_t first = two->firstStepRows(rows);
@@ -720,9 +728,11 @@ void pipelined(MetalBackend &backend, const Linear &linear, const Model &model, 
   }
   // Shares that differ by the kind of command, against each share alone.
   constexpr uint32_t kSmall = 4;
-  const std::unique_ptr<AneFfn> both = splitOf(backend, model, {kSmall, kAneUnits}, {AneFfn::kMinimumRows, 1024}),
+  const std::unique_ptr<AneFfn> both =
+      splitOf(backend, model, {kSmall, kAneUnits}, {AneFfn::kMinimumRows, AneFfn::kTwoStepRows}),
                                 small = splitOf(backend, model, {kSmall, 0}, kOneStep);
-  for (const auto &[rows, alone] : {std::pair{700u, small.get()}, std::pair{1023u, small.get()},
+  for (const auto &[rows, alone] : {std::pair{AneFfn::kTwoStepRows - 68, small.get()},
+                                    std::pair{AneFfn::kTwoStepRows - 1, small.get()},
                                     std::pair{AneFfn::kMaximumRows, two.get()}}) {
     const Forward expected = forward(backend, linear, model, alone, chunk, rows);
     const Forward got = forward(backend, linear, model, both.get(), chunk, rows);
@@ -1096,7 +1106,9 @@ void programAndInFlight(MetalBackend &backend, const Linear &linear, const Model
   };
   const std::array<std::vector<uint32_t>, 2> one = AneFfn::programRows({kAneUnits, 0}),
                                              both = AneFfn::programRows({4, kAneUnits});
-  if (one[0] != every(512, 2048) || !one[1].empty() || both[0] != every(512, 1024) || both[1] != every(512, 1024) ||
+  if (one[0] != every(AneFfn::kMinimumRows, AneFfn::kMaximumRows) || !one[1].empty() ||
+      both[0] != every(AneFfn::kMinimumRows, AneFfn::kTwoStepRows) ||
+      both[1] != every(AneFfn::kMinimumRows, AneFfn::kMaximumRows / 2) ||
       AneFfn::programRows({0, kAneUnits})[0].size() || AneFfn::programRows({kAneUnits, kAneUnits}) != both)
     fail("a split's program holds other functions than those of its shares");
   if (!AneFfn::fits(64, Steps::Two) || AneFfn::fits(65, Steps::Two) || !AneFfn::fits(128, Steps::One) ||

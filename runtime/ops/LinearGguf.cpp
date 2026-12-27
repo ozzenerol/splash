@@ -217,10 +217,11 @@ void LinearPlan::requireConfiguration() const {
        c.splits != 1 || workload_.matrix.outputSize % (HYPER_CONNECTION_MAXIMUM_STREAMS * GGUF_TILE_COLUMNS)))
     throw std::invalid_argument(
         "only unsplit column, matrix and prefill block tiles of whole stream tiles run the hyper-connection mix");
-  if (c.oneGateUpPass && ((c.tile != LinearTile::GgufColumn && !c.decodeInt8) || workload_.rows > kMaximumPairRows ||
-                          workload_.epilogue != LinearEpilogue::GateUp))
+  if (c.oneGateUpPass &&
+      ((c.tile != LinearTile::GgufColumn && c.tile != LinearTile::GgufRegister && !c.decodeInt8) ||
+       workload_.rows > kMaximumPairRows || workload_.epilogue != LinearEpilogue::GateUp))
     throw std::invalid_argument(
-        "only a column or int8 staged block gate/up of up to 16 rows runs gate and up in one pass");
+        "only a column, register, or int8 staged block gate/up of up to 16 rows runs gate and up in one pass");
   if (c.decodeInt8 && (c.tile != LinearTile::GgufStaged || !decodeInt8TakesSplits(k, c.splits)))
     throw std::invalid_argument("only a staged block plan of whole PQ2_0 blocks per split runs int8 activations");
   if (trellis_) {
@@ -315,8 +316,9 @@ LinearScratchSize LinearPlan::scratchSize() const noexcept {
   // The Table16 table and sums. Split: also partials, and one counter per 64-column tile for all lanes.
   if (config_.tile == LinearTile::GgufRegister) {
     const uint64_t rows = storageRows();
+    const uint64_t columns = config_.oneGateUpPass ? 2 * uint64_t{n} : n;
     return {tableBytes(k, rows), tableSumsBytes(LinearInput::Table16, k, rows),
-            config_.splits > 1 ? config_.splits * rows * n * sizeof(float) : 0,
+            config_.splits > 1 ? config_.splits * rows * columns * sizeof(float) : 0,
             config_.splits > 1 ? uint64_t{n / GGUF_TILE_COLUMNS} * sizeof(uint32_t) : 0};
   }
   if (config_.tile == LinearTile::GgufPrefillInt8 || config_.tile == LinearTile::GgufMatrixInt8)
@@ -673,6 +675,15 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
               {k / 32, lanes, 1}, {128, 1, 1});
   const std::string suffix = "_l" + std::to_string(lanes);
   const auto [partials, counters] = splitScratch(b, config.splits);
+  if (config.oneGateUpPass && plan.destination() == FloatOutput::BFloat16) {
+    const auto [g, u] = onePassTensors(p, *gate);
+    graph.add(std::string("gguf_decode_sg_gate_up_") + u.name() + suffix,
+              {b.scratch.input, b.scratch.sums, g.plane0, g.plane1Slot(), g.meta,
+               u.plane0, u.plane1Slot(), u.meta, b.output, partials, counters},
+              GgufDecodeParams{k, config.splits, n, u.columnOffset},
+              {u.outputSize / GGUF_TILE_COLUMNS, config.splits, 1}, {GGUF_REGISTER_THREADS, 1, 1});
+    return;
+  }
   // The fused kernel writes bf16, so fp32 rows take a dispatch per tensor.
   if (segments.size() > 1 && plan.destination() == FloatOutput::BFloat16) {
     SegmentOrder order;

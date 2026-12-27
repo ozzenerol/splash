@@ -109,9 +109,12 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
     return {.tile = LinearTile::GgufMatrix,
             .splits = matrixSplits(p.matrixSplits, w, unit.segments.weightBits16, cores,
                                    calibration.memoryBytesPerSecond)};
-  if (registers(calibration, unit.segments, w.rows))
+  if (registers(calibration, unit.segments, w.rows)) {
+    const bool onePass = gateUp && unit.oneFormat && tableTiles(w.rows) == 1;
     return {.tile = LinearTile::GgufRegister,
-            .splits = tierSplits(n / GGUF_TILE_COLUMNS, k, cores, kRegisterSplits)};
+            .splits = tierSplits(n / GGUF_TILE_COLUMNS, k, cores, kRegisterSplits),
+            .oneGateUpPass = onePass};
+  }
   const LinearConfig config = stagedProjection(calibration, w);
   return config.splits == 1 && unsplitLeavesRowGroups(w.rows) && prefillWholeGroups(calibration, w.rows, n)
              ? LinearConfig{.tile = LinearTile::GgufPrefill}
@@ -300,6 +303,10 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
   if (w.epilogue == LinearEpilogue::GateUp && w.rows <= GGUF_COLUMN_ROWS)
     configurations.push_back({.tile = LinearTile::GgufColumn,
                               .splits = columnSplits(n, k, kLeastWeightBits16, cores),
+                              .oneGateUpPass = true});
+  if (w.epilogue == LinearEpilogue::GateUp && tableTiles(w.rows) == 1 && registers(calibration, named.segments, w.rows))
+    configurations.push_back({.tile = LinearTile::GgufRegister,
+                              .splits = tierSplits(n / GGUF_TILE_COLUMNS, k, cores, kRegisterSplits),
                               .oneGateUpPass = true});
   if (registers(calibration, named.segments, w.rows)) configurations.push_back(stagedProjection(calibration, w));
   return configurations;

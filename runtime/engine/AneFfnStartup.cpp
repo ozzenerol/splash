@@ -359,7 +359,7 @@ AneFfnFinished finishAneFfn(const AneFfnModel &model, const AneFfnStart &start, 
     const auto sharesAt = [&](uint32_t aneUnits) {
       return ops::AneFfn::Shares{within(aneUnits), within(two.value_or(0))};
     };
-    const ops::AneFfn::Rows anyRows{ops::AneFfn::kMinimumRows, two ? 2 * ops::AneFfn::kMinimumRows : 0};
+    const ops::AneFfn::Rows anyRows{ops::AneFfn::kMinimumRows, two ? ops::AneFfn::kTwoStepRows : 0};
     const auto timedSplit = [&](uint32_t aneUnits) {
       AneFfnPrepared split = withinLimit(model, most, std::max(aneUnits, two.value_or(0)),
                                          [&] { return model.prepare(sharesAt(aneUnits), anyRows, true); });

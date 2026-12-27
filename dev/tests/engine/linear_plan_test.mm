@@ -926,7 +926,7 @@ void ggufPlans() {
             "the 27B gate/up pair's passes on " + std::to_string(cores) + " cores");
   }
   constexpr const char *kOnePass =
-      "only a column or int8 staged block gate/up of up to 16 rows runs gate and up in one pass";
+      "only a column, register, or int8 staged block gate/up of up to 16 rows runs gate and up in one pass";
   rejects(
       [&] {
         (void)Linear::plan(down, {.tile = LinearTile::GgufStaged, .oneGateUpPass = true, .decodeInt8 = true},
@@ -1099,15 +1099,18 @@ void ggufCoreLaws() {
                   const LinearPlan other = plan(linear, n, rows);
                   const LinearConfig c = other.configuration();
                   const uint32_t s = c.splits;
+                  const bool expectedOnePass = registers && gateUp && lanes == 1;
+                  LinearConfig normalized = c;
+                  normalized.oneGateUpPass = false;
                   require(c.tile == (registers ? LinearTile::GgufRegister : LinearTile::GgufMatrix) &&
-                              (!first || c == *first) && !c.oneGateUpPass &&
+                              (!first || normalized == *first) && c.oneGateUpPass == expectedOnePass &&
                               other.input() == (registers ? LinearInput::Table16 : LinearInput::Plain) &&
                               other.storageRows() == (registers ? rows : matrixStorageRows(rows)),
                           "GGUF decode plan depends on the batch width");
                   require(s >= 1 && s <= (registers ? 16U : 8U) && (s & (s - 1)) == 0 &&
                               (s == 1 || (registers ? k / s >= 256 : k / s >= 512 && (k / 32) % s == 0)),
                           "GGUF decode partition below the kernel floor");
-                  if (!first) first = c;
+                  if (!first) first = normalized;
                 }
                 if (cores)
                   for (const uint32_t rows : {8U, 32U}) {

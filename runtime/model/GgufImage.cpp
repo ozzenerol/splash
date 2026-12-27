@@ -556,6 +556,37 @@ std::vector<Image> targetImages(const GgufFile &file, const QwenTargetDimensions
     if (options.streamTable && problems.empty())
       images.back().streamedRows = tableRows(file, table, g.pleHeadDimension);
   }
+  // A looped target's router: the LoopRes tensors of a GGUF whose architecture says it loops.
+  if (file.find("loopres.norm_key.weight")) {
+    const GgufMetadata &loopres = file.metadata();
+    const std::string p = loopres.architecture() + ".loopres.";
+    const uint64_t numLoops = loopres.unsignedValue(p + "num_loops").value_or(0);
+    if (numLoops < 2) throw GgufError("loopres tensors with fewer than two passes");
+    const uint64_t maxLoops = std::max(numLoops, loopres.unsignedValue(p + "max_loops").value_or(numLoops));
+    const uint64_t loopStart = loopres.unsignedValue(p + "loop_start").value_or(0);
+    const uint64_t loopEnd = loopres.unsignedValue(p + "loop_end").value_or(0);
+    const uint64_t numHeads = loopres.unsignedValue(p + "num_heads").value_or(1);
+    const uint64_t queryRank = loopres.unsignedValue(p + "query_rank").value_or(0);
+    const bool exitAttn = loopres.unsignedValue(p + "exit_attn").value_or(1) != 0;
+    if (loopEnd <= loopStart || (loopEnd - loopStart) % 4 || !numHeads)
+      throw GgufError("invalid loopres metadata");
+    const uint64_t superblocks = (loopEnd - loopStart) / 4;
+    const uint64_t sites = superblocks + (exitAttn ? 1 : 0);
+    const uint64_t passSlots = maxLoops > 1 ? maxLoops - 1 : 1;
+    const uint64_t keyIds = 1 + maxLoops * superblocks;
+    Builder b(file, g, problems, "loopres.bin", g.layers, kTableImageType, options);
+    b.floatNorm("loopres.norm_key.weight", g.hiddenSize);
+    b.floatNorm("loopres.k_loop.weight", keyIds * g.hiddenSize);
+    b.floatNorm("loopres.w_pseudo.weight", passSlots * sites * g.hiddenSize);
+    b.floatNorm("loopres.rel_bias.weight", sites * numHeads * keyIds);
+    if (queryRank) {
+      b.floatNorm("loopres.norm_query.weight", g.hiddenSize);
+      b.floatNorm("loopres.a_q.weight", sites * queryRank * g.hiddenSize);
+      b.floatNorm("loopres.b_q.weight", sites * g.hiddenSize * queryRank);
+    }
+    images.push_back(b.finish());
+  }
+
   const GgufMetadata &metadata = file.metadata();
   problems.addUnread(file, layerImages,
                      metadata.unsignedValue(metadata.architecture() + ".nextn_predict_layers").value_or(0));

@@ -262,6 +262,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/NgramEmbedding.cpp \
 	runtime/ops/ShortConvolution.cpp \
 	runtime/ops/BlockResidualMix.cpp \
+	runtime/ops/LoopRes.cpp \
 	runtime/ops/MessageGate.cpp \
 	runtime/ops/LogitFinish.cpp \
 	runtime/ops/RelativeAttention.cpp \

@@ -4500,6 +4500,8 @@ ModelTelemetry Runtime::telemetry() const noexcept {
 std::vector<ops::SwiGluProjections> aneFfnLayers(const LoadedModel &model) {
   return std::visit(
       [](const auto &weights) {
+        if constexpr (requires { weights.layout.looped(); })
+          if (weights.layout.looped()) return std::vector<ops::SwiGluProjections>{};
         std::vector<ops::SwiGluProjections> layers;
         for (const auto &layer : weights.layers) {
           const std::optional<ops::SwiGluProjections> dense = denseFfn(layer);

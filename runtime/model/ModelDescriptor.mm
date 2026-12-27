@@ -1204,6 +1204,33 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
       layout.experts = ggufRoutedExperts(text, layout);
     if (draft && layout.draftChoosesMaskToken()) layout.maskToken = draftMaskToken(draft, layout);
     if (draft) dflashLayout = readDraftLayout(draft, layout);
+    if constexpr (std::is_same_v<std::decay_t<decltype(layout)>, Qwen3_8Layout>) {
+      if (NSDictionary *lr = [text[@"loopres"] isKindOfClass:[NSDictionary class]] ? text[@"loopres"] : nil) {
+        ops::LoopResConfig cfg;
+        cfg.numLoops = requireWhole(lr[@"num_loops"], "loopres num_loops");
+        cfg.maxLoops = std::max(cfg.numLoops, lr[@"max_loops"] ? requireWhole(lr[@"max_loops"], "loopres max_loops")
+                                                               : cfg.numLoops);
+        cfg.loopStart = requireWhole(lr[@"loop_start"], "loopres loop_start");
+        cfg.loopEnd = requireWhole(lr[@"loop_end"], "loopres loop_end");
+        cfg.window = lr[@"window"] ? requireWhole(lr[@"window"], "loopres window") : 1;
+        cfg.queryRank = lr[@"query_rank"] ? requireWhole(lr[@"query_rank"], "loopres query_rank") : 0;
+        cfg.numHeads = lr[@"num_heads"] ? requireWhole(lr[@"num_heads"], "loopres num_heads") : 1;
+        cfg.includePrelude = lr[@"include_prelude"] ? [lr[@"include_prelude"] boolValue] : true;
+        cfg.exitAttn = lr[@"exit_attn"] ? [lr[@"exit_attn"] boolValue] : true;
+        if (NSString *gran = [lr[@"granularity"] isKindOfClass:[NSString class]] ? lr[@"granularity"] : nil)
+          cfg.granularityLoop = (std::string_view(gran.UTF8String) == "loop");
+        if (cfg.enabled()) {
+          if (cfg.loopStart >= cfg.loopEnd || cfg.loopEnd > layout.layers || (cfg.loopEnd - cfg.loopStart) % 4 != 0 ||
+              cfg.numHeads == 0 || layout.hiddenSize % cfg.numHeads != 0)
+            throw std::invalid_argument("invalid loopres configuration");
+          layout = layout.withLoopRes(cfg);
+          if (draft) {
+            for (uint32_t i = 0; i < dflashLayout.targetLayerCount; ++i)
+              dflashLayout.targetLayers[i] = layout.loop().lastApplication(dflashLayout.targetLayers[i]);
+          }
+        }
+      }
+    }
   }, *target);
   if (draft && stated(draft, @"quantization_config")) {
     NSDictionary *quantization = requireObject(draft, @"quantization_config", "draft quantization_config");

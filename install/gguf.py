@@ -893,9 +893,38 @@ class Architecture:
     flat: bool = False
 
 
+def qwen35_text_config(metadata, arch):
+    """Optional LoopRes recurrent-depth parameters (Sabi-Noema-1.5) for qwen35 GGUFs."""
+    prefix = f"{arch}.loopres."
+    num_loops = metadata.values.get(prefix + "num_loops", 0)
+    if type(num_loops) is not int or num_loops < 2:
+        return {}
+    loop_start = metadata.require(prefix + "loop_start", int)
+    loop_end = metadata.require(prefix + "loop_end", int)
+    num_heads = metadata.values.get(prefix + "num_heads", 1)
+    if loop_start < 0 or loop_end <= loop_start or (loop_end - loop_start) % 4 or num_heads < 1:
+        raise ModelError("invalid loopres layer slice or head count")
+    max_loops = metadata.values.get(prefix + "max_loops", num_loops)
+    optional = metadata.values
+    return {
+        "loopres": {
+            "num_loops": num_loops,
+            "max_loops": max(num_loops, int(max_loops)),
+            "loop_start": loop_start,
+            "loop_end": loop_end,
+            "window": int(optional.get(prefix + "window", 1)),
+            "include_prelude": bool(optional.get(prefix + "include_prelude", True)),
+            "query_rank": int(optional.get(prefix + "query_rank", 0)),
+            "exit_attn": bool(optional.get(prefix + "exit_attn", True)),
+            "num_heads": num_heads,
+            "granularity": str(optional.get(prefix + "granularity", "superblock")),
+        }
+    }
+
+
 # The GGUF text architectures Splash serves, by general.architecture.
 ARCHITECTURES = {
-    "qwen35": Architecture("qwen3_5_text", moe=False),
+    "qwen35": Architecture("qwen3_5_text", moe=False, text_config=qwen35_text_config),
     "qwen35moe": Architecture("qwen3_5_moe_text", moe=True),
     "qwen4exp": Architecture("qwen4_exp_text", moe=True),
     "flint": Architecture(

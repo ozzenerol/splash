@@ -338,7 +338,7 @@ inline constexpr AttentionCalibration kApple9Attention = [] {
                       .corePageNs = 400,
                       .combineNs = 1'500,
                       .reduceNs = 2'000};
-  row.denseDecodeTile = {.residentPerFourCores = 12, .splitNs = 20'000, .pageNs = 8'000, .corePageNs = 7'200};
+  row.denseDecodeTile = {.residentPerFourCores = 16, .splitNs = 20'000, .pageNs = 8'000, .corePageNs = 7'200};
   return row;
 }();
 

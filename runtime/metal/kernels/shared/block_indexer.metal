@@ -336,11 +336,20 @@ struct IndexerPrefillScoreTile {
 };
 
 // For tiles that stage their queries. `products` may overwrite `k` only once the MPP product has read it.
+// When all Rows are active (`rows == TileRows`), queries stay in device memory so `k` and `products` need not alias.
 template <uint Rows> struct IndexerStagedScoreTile {
-  alignas(16) bfloat q[Rows * kHeads * kDimension];
   union {
-    alignas(16) bfloat k[kScoreBlocks * kDimension];
-    alignas(16) float products[Rows * kHeads * kScoreBlocks];
+    struct {
+      alignas(16) bfloat q[Rows * kHeads * kDimension];
+      union {
+        alignas(16) bfloat k[kScoreBlocks * kDimension];
+        alignas(16) float products[Rows * kHeads * kScoreBlocks];
+      };
+    } staged;
+    struct {
+      alignas(16) bfloat k[kScoreBlocks * kDimension];
+      alignas(16) float products[Rows * kHeads * kScoreBlocks];
+    } direct;
   };
 };
 
@@ -496,9 +505,10 @@ kernel void block_indexer_score_small(device bfloat *queries [[buffer(0)]],
   const uint complete = (p.first_position + p.row_offset + row0 + rows) / kBlock;
   const uint2 run = indexer_step_run((complete + kScoreBlocks - 1) / kScoreBlocks, group.x, groups.x);
   if (complete <= p.top_blocks || run.x == run.y) return;
-  indexer_load_queries<kScoreRows>(tile.q, queries + (ulong(p.row_offset) + row0) * kHeads * kDimension, rows, tid);
-  indexer_score_steps<kScoreRows, 1, true>(tile.q, tile.k, tile.products, index_table, p.index_offset, scores, row0,
-                                           rows, p.score_stride, run, complete, tid);
+  indexer_load_queries<kScoreRows>(tile.staged.q, queries + (ulong(p.row_offset) + row0) * kHeads * kDimension, rows,
+                                   tid);
+  indexer_score_steps<kScoreRows, 1, true>(tile.staged.q, tile.staged.k, tile.staged.products, index_table,
+                                           p.index_offset, scores, row0, rows, p.score_stride, run, complete, tid);
 }
 
 // Codes block b's key at b and head h of row r at score_stride + r * kHeads + h; `limits` bound a group's keys.
@@ -607,6 +617,9 @@ inline void indexer_score_tree_body(
   const uint2 run =
       own ? uint2(0) : indexer_step_run((history + kScoreBlocks - 1) / kScoreBlocks, group.x, groups.x - 1);
   if (!own && run.x == run.y) return;
+  const bool full_tile = rows == TileRows;
+  threadgroup bfloat *tile_k = full_tile ? tile.direct.k : tile.staged.k;
+  threadgroup float *products = full_tile ? tile.direct.products : tile.staged.products;
   if (own)
     for (uint chunk = tid; chunk < kScoreBlocks * kScoreChunks; chunk += kScoreThreads) {
       const uint row = chunk / kScoreChunks;
@@ -614,27 +627,28 @@ inline void indexer_score_tree_body(
       if (row < rows && (anchor + tree[lane.first + row].depth) % kBlock == kBlock - 1)
         data = reinterpret_cast<device const uint4 *>(block_keys +
                                                       (ulong(lane.first) + row) * kDimension)[chunk % kScoreChunks];
-      reinterpret_cast<threadgroup uint4 *>(tile.k)[chunk] = data;
+      reinterpret_cast<threadgroup uint4 *>(tile_k)[chunk] = data;
     }
-  threadgroup bfloat *tile_k = tile.k;
-  threadgroup float *products = tile.products;
   device const SplashKvPage *index_table = splash_lane_buffer<const SplashKvPage>(lanes, batch);
   const uint index_offset = p.index_offset, score_stride = p.score_stride;
-  const auto score = [&](auto lane_queries) {
+  device bfloat *lane_queries = queries + ulong(lane.first) * kHeads * kDimension;
+  if (full_tile) {
     if (own) {
-      indexer_tile_products<TileRows, true>(lane_queries, tile_k, products);
+      indexer_tile_products<TileRows, false>(lane_queries, tile_k, products);
       indexer_emit_own_scores(tree, scores, products, lane.first, rows, anchor, score_stride, tid);
     } else {
-      indexer_score_steps<TileRows, 1, true>(lane_queries, tile_k, products, index_table, index_offset, scores,
+      indexer_score_steps<TileRows, 1, false>(lane_queries, tile_k, products, index_table, index_offset, scores,
+                                              lane.first, rows, score_stride, run, history, tid);
+    }
+  } else {
+    indexer_load_queries<TileRows>(tile.staged.q, lane_queries, rows, tid);
+    if (own) {
+      indexer_tile_products<TileRows, true>(tile.staged.q, tile_k, products);
+      indexer_emit_own_scores(tree, scores, products, lane.first, rows, anchor, score_stride, tid);
+    } else {
+      indexer_score_steps<TileRows, 1, true>(tile.staged.q, tile_k, products, index_table, index_offset, scores,
                                              lane.first, rows, score_stride, run, history, tid);
     }
-  };
-  device bfloat *lane_queries = queries + ulong(lane.first) * kHeads * kDimension;
-  if (rows == TileRows) {
-    score(lane_queries);
-  } else {
-    indexer_load_queries<TileRows>(tile.q, lane_queries, rows, tid);
-    score(tile.q);
   }
 }
 

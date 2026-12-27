@@ -190,7 +190,7 @@ inline void splash_sparse_softmax_lane(
     SplashAttentionTree tree, device const uint *attended, uint lane_index) {
   constexpr uint TokensPerLane = 8;
   constexpr uint LanesPerRow = Tokens / TokensPerLane;
-  constexpr float Scale = splash_attention_scale<HeadDim>();
+  constexpr float Scale = splash_attention_scale<HeadDim>() * M_LOG2E_F;
   static_assert(TokensPerLane == 2 * SplashSparseBlockTokens, "a lane's tokens are two blocks");
   static_assert(LanesPerRow == 2 || LanesPerRow == 4, "a row's lanes shuffle as a pair or a quad");
   const uint fused_row = lane_index / LanesPerRow;
@@ -213,14 +213,21 @@ inline void splash_sparse_softmax_lane(
           (first + t < anchor || ((ancestors >> min(first + t - anchor, 31u)) & 1u)))
         allowed |= 1u << (slot * SplashSparseBlockTokens + t);
   }
-  float score[TokensPerLane];
-#pragma unroll
-  for (uint j = 0; j < TokensPerLane; ++j) {
-    float value = scores[fused_row * Tokens + column + j];
-    if constexpr (Quantized)
-      value *= key_scales[column + j];
-    score[j] = (allowed >> j) & 1u ? value * Scale : -INFINITY;
+  threadgroup const float4 *scores4 =
+      reinterpret_cast<threadgroup const float4 *>(scores + fused_row * Tokens + column);
+  float4 low = scores4[0], high = scores4[1];
+  if constexpr (Quantized) {
+    threadgroup const float4 *ks4 = reinterpret_cast<threadgroup const float4 *>(key_scales + column);
+    low *= ks4[0];
+    high *= ks4[1];
   }
+  low *= Scale;
+  high *= Scale;
+  float score[TokensPerLane] = {
+      (allowed & 1u) ? low.x : -INFINITY,        (allowed & 2u) ? low.y : -INFINITY,
+      (allowed & 4u) ? low.z : -INFINITY,        (allowed & 8u) ? low.w : -INFINITY,
+      (allowed & 16u) ? high.x : -INFINITY,      (allowed & 32u) ? high.y : -INFINITY,
+      (allowed & 64u) ? high.z : -INFINITY,      (allowed & 128u) ? high.w : -INFINITY};
   float local_max = -INFINITY;
 #pragma unroll
   for (uint j = 0; j < TokensPerLane; ++j)
@@ -234,7 +241,7 @@ inline void splash_sparse_softmax_lane(
   float local_sum = 0.0f;
 #pragma unroll
   for (uint j = 0; j < TokensPerLane; ++j) {
-    probability[j] = (allowed >> j) & 1u ? fast::exp(score[j] - next_max) : 0.0f;
+    probability[j] = (allowed >> j) & 1u ? fast::exp2(score[j] - next_max) : 0.0f;
     local_sum += probability[j];
   }
   local_sum += simd_shuffle_xor(local_sum, 1);
@@ -243,20 +250,31 @@ inline void splash_sparse_softmax_lane(
   if (column == 0) {
     const float scale = next_max == -INFINITY || next_max == previous_max
                             ? 1.0f
-                            : fast::exp(previous_max - next_max);
+                            : fast::exp2(previous_max - next_max);
     previous_scale[fused_row] = scale;
     row_sum[fused_row] = row_sum[fused_row] * scale + local_sum;
     row_max[fused_row] = next_max;
     if (scale != 1.0f)
       atomic_store_explicit(rescale, 1u, memory_order_relaxed);
   }
-#pragma unroll
-  for (uint j = 0; j < TokensPerLane; ++j) {
-    float weighted = probability[j];
-    if constexpr (Quantized)
-      weighted = (allowed >> j) & 1u ? weighted * value_scales[column + j] : 0.0f;
-    probabilities[fused_row * Tokens + column + j] = bfloat(weighted);
+  float4 low_scales(1.0f), high_scales(1.0f);
+  if constexpr (Quantized) {
+    threadgroup const float4 *vs4 = reinterpret_cast<threadgroup const float4 *>(value_scales + column);
+    low_scales = vs4[0];
+    high_scales = vs4[1];
   }
+  const float4 out_low((allowed & 1u) ? probability[0] * low_scales.x : 0.0f,
+                       (allowed & 2u) ? probability[1] * low_scales.y : 0.0f,
+                       (allowed & 4u) ? probability[2] * low_scales.z : 0.0f,
+                       (allowed & 8u) ? probability[3] * low_scales.w : 0.0f);
+  const float4 out_high((allowed & 16u) ? probability[4] * high_scales.x : 0.0f,
+                        (allowed & 32u) ? probability[5] * high_scales.y : 0.0f,
+                        (allowed & 64u) ? probability[6] * high_scales.z : 0.0f,
+                        (allowed & 128u) ? probability[7] * high_scales.w : 0.0f);
+  threadgroup bfloat4 *probabilities4 =
+      reinterpret_cast<threadgroup bfloat4 *>(probabilities + fused_row * Tokens + column);
+  probabilities4[0] = bfloat4(out_low);
+  probabilities4[1] = bfloat4(out_high);
 }
 
 // `list` is null for the whole history. Entries past the history count as none, so that no list makes the tile read
@@ -445,7 +463,7 @@ inline void splash_sparse_attention_tile(
                        array<int, 2>{1, D});
   running.store(target.slice<D, M>(0, 0));
   if (thread_index < M) {
-    statistics[(part + thread_index) * 2] = scratch.row_max[thread_index];
+    statistics[(part + thread_index) * 2] = scratch.row_max[thread_index] * M_LN2_F;
     statistics[(part + thread_index) * 2 + 1] = scratch.row_sum[thread_index];
   }
 }

@@ -211,7 +211,7 @@ inline void splash_attention_page_softmax(
   float local_sum = 0.0f;
 #pragma unroll
   for (uint j = 0; j < TokensPerLane; ++j) {
-    probability[j] = seen[j] ? fast::exp(score[j] - next_max) : 0.0f;
+    probability[j] = seen[j] ? fast::exp2(score[j] - next_max) : 0.0f;
     local_sum += probability[j];
   }
   local_sum += simd_shuffle_xor(local_sum, 1);
@@ -219,7 +219,7 @@ inline void splash_attention_page_softmax(
   if (column == 0) {
     const float scale = next_max == -INFINITY || next_max == previous_max
                             ? 1.0f
-                            : fast::exp(previous_max - next_max);
+                            : fast::exp2(previous_max - next_max);
     previous_scale[fused_row] = scale;
     row_sum[fused_row] = row_sum[fused_row] * scale + local_sum;
     row_max[fused_row] = next_max;
@@ -424,6 +424,7 @@ inline void splash_paged_attention_tile(
       running[index] = 0.0f;
   }
 
+  const float score_scale_log2 = score_scale * M_LOG2E_F;
   const SplashAttentionWholePages whole =
       splash_attention_whole_pages<Window>(committed_tokens, active_rows, in_tree, tree.anchor);
   for (uint page = page_begin; page < page_end; ++page) {
@@ -453,18 +454,19 @@ inline void splash_paged_attention_tile(
     SplashQ4PageValues<D> pending;
     if constexpr (Packed)
       pending.load(tensors, visible_tokens - token_start, thread_index);
+    threadgroup atomic_uint *page_rescale = &rescale[page & 1u];
     if (thread_index == 0)
-      atomic_store_explicit(rescale, 0u, memory_order_relaxed);
+      atomic_store_explicit(page_rescale, 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (page >= whole.begin && page < whole.end)
       splash_attention_page_softmax<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, false>(
-          page_score_tile, score_scale, probabilities, row_max, row_sum, previous_scale, rescale,
+          page_score_tile, score_scale_log2, probabilities, row_max, row_sum, previous_scale, page_rescale,
           reinterpret_cast<device const float4 *>(key_scales),
           reinterpret_cast<device const float4 *>(value_scales), token_start,
           visible_tokens, committed_tokens, active_rows, in_tree, tree.anchor, ancestors, depth, thread_index);
     else
       splash_attention_page_softmax<QueryHeadsPerKVHead, RowsPerTile, Window, Quantized, true>(
-          page_score_tile, score_scale, probabilities, row_max, row_sum, previous_scale, rescale,
+          page_score_tile, score_scale_log2, probabilities, row_max, row_sum, previous_scale, page_rescale,
           reinterpret_cast<device const float4 *>(key_scales),
           reinterpret_cast<device const float4 *>(value_scales), token_start,
           visible_tokens, committed_tokens, active_rows, in_tree, tree.anchor, ancestors, depth, thread_index);
@@ -481,7 +483,7 @@ inline void splash_paged_attention_tile(
         stage = next;
       }
     }
-    if (atomic_load_explicit(rescale, memory_order_relaxed)) {
+    if (atomic_load_explicit(page_rescale, memory_order_relaxed)) {
 #pragma unroll
       for (ushort index = 0; index < running.get_capacity(); ++index) {
         if (!running_full && !running.is_valid_element(index))
@@ -492,13 +494,16 @@ inline void splash_paged_attention_tile(
     }
     auto vs = vt.template slice<N, D>(0, 0);
     pv.run(p0, vs, running);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Unpacked paths (INT8/BF16) do not reuse `stage` across pages, and the next page's barrier #1
+    // already separates PV's reads of `probabilities` from the next softmax's writes.
+    if constexpr (Packed)
+      threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   auto target = tensor(partials + slot * M * D, dextents<int, 2>{D, M},
                        array<int, 2>{1, D});
   running.store(target.slice<D, M>(0, 0));
   if (thread_index < M) {
-    statistics[(slot * M + thread_index) * 2] = row_max[thread_index];
+    statistics[(slot * M + thread_index) * 2] = row_max[thread_index] * M_LN2_F;
     statistics[(slot * M + thread_index) * 2 + 1] = row_sum[thread_index];
   }
 }

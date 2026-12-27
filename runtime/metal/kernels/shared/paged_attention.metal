@@ -87,10 +87,10 @@ inline void splash_attention_reduce_phase(
     threadgroup float previous_scale[M];                                                                      \
     constexpr bool packed = is_same<CacheElement, SplashKvQ4>::value;                                         \
     alignas(16) threadgroup bfloat stage[packed ? N * HeadDim : 1];                                           \
-    threadgroup atomic_uint rescale;                                                                          \
+    threadgroup atomic_uint rescale[2];                                                                       \
     splash_attention_split_phase<Heads, Group, HeadDim, Window, CacheElement, Int8Queries>(                   \
         queries, partials, statistics, tree, layout, params, splits, page_tables, scores, probabilities,      \
-        row_max, row_sum, previous_scale, &rescale, group, thread_index, stage);                              \
+        row_max, row_sum, previous_scale, rescale, group, thread_index, stage);                               \
   }
 
 // q8q: INT8 pages with INT8 queries.

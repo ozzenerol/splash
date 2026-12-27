@@ -473,8 +473,9 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
       config.downColumnTiles = kMoeDownColumnTiles;
     return config;
   }
-  config.expertTile = routes <= shape.experts ? MoeExpertTile::M8 : MoeExpertTile::M32;
-  // Beyond 32 rows on 8-row tiles separate passes are faster.
+  // On Apple9, M8 beats M32 up to ~4 routes/expert (rows 40-128 on 256-expert Qwen4),
+  // while M8 chained passes stay bounded to 32 rows.
+  config.expertTile = routes <= uint64_t{4} * shape.experts ? MoeExpertTile::M8 : MoeExpertTile::M32;
   config.chainedPasses = step == StepKind::Decode && rows <= kMaximumDecodeTileRows &&
                          (config.expertTile == MoeExpertTile::M32 || rows <= uint32_t(MoeExpertTile::M32)) &&
                          shape.hiddenSize / GGUF_TILE_COLUMNS <= MOE_CHAINED_MAX_DOWN_COLUMNS;

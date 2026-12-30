@@ -49,8 +49,8 @@ SplashAttentionTileCosts stepCosts(const AttentionCalibration &calibration, bool
   return {.cores = calibration.cores,
           .resident = std::max(tile.residentPerFourCores * calibration.cores / 4, 1U),
           .split_ns = tile.splitNs,
-          .page_ns = tile.pageNs,
-          .core_page_ns = tile.corePageNs,
+          .page_ns = tile.pageNs * headDimension / 256,
+          .core_page_ns = tile.corePageNs * headDimension / 256,
           .queue_pages = tile.queuePages};
 }
 
@@ -344,6 +344,9 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
     }
     // The splits a chunk would take in tiles decide its queries' precision, in parts too.
     splitReads = std::max(splitReads, (pages + splits - 1) / splits);
+    if (!inParts && !sparse && !stepSplits && pages <= 64 &&
+        uint64_t{tiles} * layout.kvHeads * denseTileParts(queryHeads, layout) >= 2 * uint64_t{calibration.cores})
+      splits = 1;
     // The device picks a dense decode lane's splits, at most one a page.
     if (stepSplits) splits = static_cast<uint32_t>(std::min<uint64_t>(pages, kv::kAttentionMaximumSplits));
     sequencePages[plan.sequenceCount_] = pages;
@@ -673,6 +676,7 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
       slot += tiles * plan.layout.kvHeads * sequence.splits;
     }
     metal::BufferList split{queries, partials, statistics, rows.tree ? rows.tree : partials, rows.layout};
+    if (!plan.sparse) split.insert(split.end(), {gates, output.hidden});
     metal::BufferList reduce{partials, statistics, gates, output.hidden, tableInput, tableSums, rows.layout};
     if (plan.sparse) {
       const metal::MetalBuffer &lists = blocks.stride ? blocks.lists : partials;
@@ -697,14 +701,18 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
       graph.alsoBind(rows.splits);
       return slot;
     }
-    const SplashAttentionSplits listed = plan.sparse ? SplashAttentionSplits{}
-                                                     : listSplits(params, plan.layout.kvHeads,
-                                                                  denseTileParts(plan.queryHeads, plan.layout));
+    SplashAttentionSplits listed = plan.sparse ? SplashAttentionSplits{}
+                                               : listSplits(params, plan.layout.kvHeads,
+                                                            denseTileParts(plan.queryHeads, plan.layout));
+    const bool directOutput = !plan.sparse && !plan.sinks && !table && dispatch.splits == 1;
+    if (directOutput) listed.threadgroups[2] = 0;
     graph.add(splitPipeline, std::move(split), params, plan.splitGroups(dispatch), threads);
     if (!plan.sparse) graph.alsoBind(listed);
     graph.addresses(pageTables);
-    graph.add(reducePipeline, std::move(reduce), params, plan.reduceGroups(dispatch), headThreads(plan.layout));
-    if (!plan.sparse) graph.alsoBind(listed);
+    if (!directOutput) {
+      graph.add(reducePipeline, std::move(reduce), params, plan.reduceGroups(dispatch), headThreads(plan.layout));
+      if (!plan.sparse) graph.alsoBind(listed);
+    }
     return slot;
   };
   if (plan.stepSplits()) {

@@ -79,15 +79,24 @@ kernel void ane_ffn_pack(device const char *codes [[buffer(0)]],
 
 // The four values of `row` at inputs [input, input + 4): pairs 2h and 2h + 1 of chunk c of their group.
 // Reads only that chunk, and chunk 0 for formats that keep their scale in the chunks.
+// For 8-group uint4-meta formats (Q4_K, Q5_K), all 32 lanes of a 128-element rotation unit share one meta unit,
+// so lane 0 loads the header once and broadcasts it across the simdgroup.
 template <class F>
 inline void ane_ffn_gguf_values(thread float (&value)[4], device uchar *plane0, device uchar *plane1,
-                                device uchar *meta, uint groups, uint row, uint input) {
+                                device uchar *meta, uint groups, uint row, uint input, uint lane) {
   const uint group = input >> 5, h = (input >> 4) & 1;
   const ushort c = (input >> 2) & 3;
   const ulong unit = quant_tile_index(row, group, groups);
   device uchar *p0 = plane0 + unit * F::P0, *p1 = plane1 + unit * F::P1;
-  const typename F::Meta header =
-      F::loadMeta(meta + quant_tile_index(row, group / F::MetaGroups, groups / F::MetaGroups) * F::MetaBytes);
+  typename F::Meta header;
+  if constexpr (!F::ScaleInChunk && F::MetaGroups == 8 && metal::is_same<typename F::Meta, uint4>::value) {
+    uint4 m0 = uint4(0);
+    if (lane == 0)
+      m0 = F::loadMeta(meta + quant_tile_index(row, group / F::MetaGroups, groups / F::MetaGroups) * F::MetaBytes);
+    header = uint4(simd_broadcast(m0.x, 0), simd_broadcast(m0.y, 0), simd_broadcast(m0.z, 0), simd_broadcast(m0.w, 0));
+  } else {
+    header = F::loadMeta(meta + quant_tile_index(row, group / F::MetaGroups, groups / F::MetaGroups) * F::MetaBytes);
+  }
   const typename F::Chunk q = F::loadChunk(p0, p1, c);
   QuantCoef k;
   if constexpr (F::ScaleInChunk) k = F::coef(header, F::loadChunk(p0, p1, 0));
@@ -146,7 +155,7 @@ inline void ane_ffn_weight_rows(device uchar *a, device uchar *b, device uchar *
     const uint inputs = params.input + (ane_ffn_rows_descend<K>() ? block : ane_ffn_descending(block, params.width));
     float value[K][4];
     for (uint k = 0; k < K; ++k)
-      ane_ffn_gguf_values<F>(value[k], a, b, c, params.groups, source, inputs + k * ANE_FFN_ROTATION_UNIT + lane * 4);
+      ane_ffn_gguf_values<F>(value[k], a, b, c, params.groups, source, inputs + k * ANE_FFN_ROTATION_UNIT + lane * 4, lane);
     ane_ffn_rotate_block<K>(value, lane, sign);
     for (uint k = 0; k < K; ++k)
       *(device char4 *)(output + ulong(row) * params.stride + block + k * ANE_FFN_ROTATION_UNIT + lane * 4) =
@@ -168,7 +177,7 @@ inline void ane_ffn_row_scales(device uchar *a, device uchar *b, device uchar *c
     float value[K][4];
     for (uint k = 0; k < K; ++k)
       ane_ffn_gguf_values<F>(value[k], a, b, c, params.groups, source,
-                             params.input + block + k * ANE_FFN_ROTATION_UNIT + lane * 4);
+                             params.input + block + k * ANE_FFN_ROTATION_UNIT + lane * 4, lane);
     ane_ffn_rotate_block<K>(value, lane, sign);
     for (uint k = 0; k < K; ++k)
       for (uint e = 0; e < 4; ++e) peak = max(peak, fabs(value[k][e]));

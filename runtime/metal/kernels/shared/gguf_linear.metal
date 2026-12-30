@@ -90,9 +90,8 @@ inline void gguf_prefill_rows(device bfloat *input, device uchar *w0, device uch
     if (turn != simd_group) continue;
     gguf_elements(acc, [&](uint row, uint column, float v) { sums[row * Cols + column] = v; });
     simdgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint row = simd_lane; row < Rows; row += 32)
-#pragma unroll
-      for (ushort column = 0; column < Cols; ++column) store(row, column0 + column, sums[row * Cols + column]);
+    static_assert(Cols == 32, "one lane per column");
+    for (uint row = 0; row < Rows; ++row) store(row, column0 + simd_lane, sums[row * Cols + simd_lane]);
   }
 }
 // `origin` is the tile's first column in the planes. The two loops differ only in the rows their matmuls hold.

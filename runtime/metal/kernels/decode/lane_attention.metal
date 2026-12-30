@@ -46,10 +46,14 @@ inline void splash_attention_lane_split(
   kernel void Name(device bfloat *queries [[buffer(0)]], device float *partials [[buffer(1)]],                       \
                    device float *statistics [[buffer(2)]], device const SplashTreeRow *tree [[buffer(3)]],           \
                    device const SplashLaneRows *layout [[buffer(4)]],                                                \
-                   constant SplashAttentionParams &params [[buffer(5)]],                                             \
-                   constant SplashAttentionSplits &splits [[buffer(6)]],                                             \
-                   constant ulong *page_tables [[buffer(7)]], uint3 group [[threadgroup_position_in_grid]],          \
+                   device const bfloat *packed_qkv [[buffer(5)]],                                                    \
+                   device bfloat *hidden [[buffer(6)]],                                                              \
+                   constant SplashAttentionParams &params [[buffer(7)]],                                             \
+                   constant SplashAttentionSplits &splits [[buffer(8)]],                                             \
+                   constant ulong *page_tables [[buffer(9)]], uint3 group [[threadgroup_position_in_grid]],          \
                    ushort lane [[thread_index_in_simdgroup]], ushort simd_group [[simdgroup_index_in_threadgroup]]) { \
+    (void)packed_qkv;                                                                                                \
+    (void)hidden;                                                                                                    \
     threadgroup SplashChunkScratch<HeadDim> scratch;                                                                 \
     splash_attention_lane_split<Heads, Group, HeadDim, Window, CacheElement, Int8Queries>(                           \
         queries, partials, statistics, tree, layout, params, splits, page_tables, scratch, group, lane, simd_group); \

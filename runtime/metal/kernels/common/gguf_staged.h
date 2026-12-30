@@ -82,6 +82,20 @@ inline void dequant32_chunks(typename F::Payload w, typename F::Meta meta, ushor
 template <class F, bool Wide = false>
 inline void dequant32(typename F::Payload w, typename F::Meta meta, ushort j, threadgroup half2 *tl,
                       threadgroup half *dst) {
+  if constexpr (Wide && F::Id == GGUF_FMT_Q4K) {
+    // Run Q4_K prefill dequantization on Apple9's 2x-rate FP16 ALU pipe instead of contending with FP32 MMA.
+    const QuantCoef k = F::coef(meta, j);
+    const half4 s(half(k.s.x)), m(half(k.m.x)), bias(1024.0h);
+#pragma unroll
+    for (ushort c = 0; c < 4; ++c) {
+      const uint4 p = F::codes(F::chunk(w, c));
+      const half4 lo = fma(as_type<half4>(p.xy | 0x64006400u) - bias, s, m);
+      const half4 hi = fma(as_type<half4>(p.zw | 0x64006400u) - bias, s, m);
+      *((threadgroup half4 *)(dst + 4 * c)) = lo;
+      *((threadgroup half4 *)(dst + 16 + 4 * c)) = hi;
+    }
+    return;
+  }
   constexpr bool Direct = Wide && (F::Id == GGUF_FMT_Q4K || QuantWideCodes<F>::value);
   dequant32_chunks<F, Direct>(w, meta, j, tl, [&](ushort c, half4 lo, half4 hi) __attribute__((always_inline)) {
     *((threadgroup half4 *)(dst + 4 * c)) = lo; *((threadgroup half4 *)(dst + 16 + 4 * c)) = hi;

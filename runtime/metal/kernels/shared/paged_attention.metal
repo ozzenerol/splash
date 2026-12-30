@@ -5,11 +5,11 @@
 
 // KV heads vary first, then the places of the dispatch's list (SplashAttentionSplits).
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint HeadDim, uint Window, typename CacheElement,
-          bool Int8Queries>
+          bool Int8Queries, bool Gated, bool GatesAfterQueries>
 inline void splash_attention_split_phase(
     device bfloat *queries, device float *partials, device float *statistics, device const SplashTreeRow *tree,
-    device const SplashLaneRows *layout, constant SplashAttentionParams &params,
-    constant SplashAttentionSplits &splits, constant ulong *page_tables,
+    device const SplashLaneRows *layout, device const bfloat *packed_qkv, device bfloat *hidden,
+    constant SplashAttentionParams &params, constant SplashAttentionSplits &splits, constant ulong *page_tables,
     threadgroup float *scores, threadgroup bfloat *probabilities,
     threadgroup float *row_max, threadgroup float *row_sum, threadgroup float *previous_scale,
     threadgroup atomic_uint *rescale, uint3 group, uint thread_index, threadgroup bfloat *stage) {
@@ -30,11 +30,13 @@ inline void splash_attention_split_phase(
   if (!tile.active || split >= tile.splits)
     return;
   splash_paged_attention_tile<KVHeads, QueryHeadsPerKVHead, SPLASH_ATTENTION_TILE_ROWS / Parts, HeadDim, Window,
-                              CacheElement, Int8Queries>(
+                              CacheElement, Int8Queries, Gated, GatesAfterQueries>(
       queries + tile.offset, splash_attention_page_table(page_tables, params, s),
       params.kv, kv_head, tile.first_position, tile.active_rows, tile.splits, split, partials, statistics,
       tile.first_slot + split, scores, probabilities, row_max, row_sum, previous_scale, rescale,
-      splash_attention_tree(params, sequence, rows, tree, tile.first_position), thread_index, stage);
+      splash_attention_tree(params, sequence, rows, tree, tile.first_position), thread_index, stage,
+      packed_qkv, hidden, &params, s, rows, tile.first_position - sequence.committed_tokens,
+      splits.threadgroups[2] == 0u && tile.splits == 1u);
 }
 
 // A threadgroup of HeadDim threads writes one fused row of tile group.z.
@@ -66,16 +68,26 @@ inline void splash_attention_reduce_phase(
       group.x * QueryHeadsPerKVHead + fused_row % QueryHeadsPerKVHead, thread_index, place.writes, pairs);
 }
 
-#define PAGED_ATTENTION_SPLIT(Name, Heads, Group, HeadDim, Window, CacheElement, Int8Queries)                 \
+#define SPLASH_SPLIT_GATED_GATED true
+#define SPLASH_SPLIT_GATED_GATES_AFTER_QUERIES true
+#define SPLASH_SPLIT_GATED_SINKS false
+#define SPLASH_SPLIT_AFTER_GATED false
+#define SPLASH_SPLIT_AFTER_GATES_AFTER_QUERIES true
+#define SPLASH_SPLIT_AFTER_SINKS false
+
+#define PAGED_ATTENTION_SPLIT(Name, Heads, Group, HeadDim, Window, CacheElement, Int8Queries, Gated,          \
+                              GatesAfterQueries)                                                              \
   kernel void Name(                                                                                           \
       device bfloat *queries [[buffer(0)]],                                                                   \
       device float *partials [[buffer(1)]],                                                                   \
       device float *statistics [[buffer(2)]],                                                                 \
       device const SplashTreeRow *tree [[buffer(3)]],                                                         \
       device const SplashLaneRows *layout [[buffer(4)]],                                                      \
-      constant SplashAttentionParams &params [[buffer(5)]],                                                   \
-      constant SplashAttentionSplits &splits [[buffer(6)]],                                                   \
-      constant ulong *page_tables [[buffer(7)]],                                                              \
+      device const bfloat *packed_qkv [[buffer(5)]],                                                          \
+      device bfloat *hidden [[buffer(6)]],                                                                    \
+      constant SplashAttentionParams &params [[buffer(7)]],                                                   \
+      constant SplashAttentionSplits &splits [[buffer(8)]],                                                   \
+      constant ulong *page_tables [[buffer(9)]],                                                              \
       uint3 group [[threadgroup_position_in_grid]],                                                           \
       uint thread_index [[thread_index_in_threadgroup]]) {                                                    \
     constexpr uint M = Group * SPLASH_ATTENTION_TILE_ROWS / SPLASH_ATTENTION_TILE_PARTS(Group);               \
@@ -88,19 +100,23 @@ inline void splash_attention_reduce_phase(
     constexpr bool packed = is_same<CacheElement, SplashKvQ4>::value;                                         \
     alignas(16) threadgroup bfloat stage[packed ? N * HeadDim : 1];                                           \
     threadgroup atomic_uint rescale[2];                                                                       \
-    splash_attention_split_phase<Heads, Group, HeadDim, Window, CacheElement, Int8Queries>(                   \
-        queries, partials, statistics, tree, layout, params, splits, page_tables, scores, probabilities,      \
-        row_max, row_sum, previous_scale, rescale, group, thread_index, stage);                               \
+    splash_attention_split_phase<Heads, Group, HeadDim, Window, CacheElement, Int8Queries, Gated,             \
+                                 GatesAfterQueries>(                                                          \
+        queries, partials, statistics, tree, layout, packed_qkv, hidden, params, splits, page_tables, scores, \
+        probabilities, row_max, row_sum, previous_scale, rescale, group, thread_index, stage);                \
   }
 
 // q8q: INT8 pages with INT8 queries.
 #define PAGED_ATTENTION_SPLITS(Suffix, Heads, Group, HeadDim, Window, Output)                                 \
-  PAGED_ATTENTION_SPLIT(attention_q8_split##Suffix, Heads, Group, HeadDim, Window, int8_t, false)             \
-  PAGED_ATTENTION_SPLIT(attention_q8q_split##Suffix, Heads, Group, HeadDim, Window, int8_t, true)             \
-  PAGED_ATTENTION_SPLIT(attention_bf16_split##Suffix, Heads, Group, HeadDim, Window, bfloat, false)
+  PAGED_ATTENTION_SPLIT(attention_q8_split##Suffix, Heads, Group, HeadDim, Window, int8_t, false,             \
+                        SPLASH_SPLIT_GATED_##Output, SPLASH_SPLIT_AFTER_##Output)                             \
+  PAGED_ATTENTION_SPLIT(attention_q8q_split##Suffix, Heads, Group, HeadDim, Window, int8_t, true,             \
+                        SPLASH_SPLIT_GATED_##Output, SPLASH_SPLIT_AFTER_##Output)                             \
+  PAGED_ATTENTION_SPLIT(attention_bf16_split##Suffix, Heads, Group, HeadDim, Window, bfloat, false,           \
+                        SPLASH_SPLIT_GATED_##Output, SPLASH_SPLIT_AFTER_##Output)
 SPLASH_ATTENTION_DENSE_GEOMETRIES(PAGED_ATTENTION_SPLITS)
 #undef PAGED_ATTENTION_SPLITS
-PAGED_ATTENTION_SPLIT(attention_q4_split_kv2_g16_d128, 2, 16, 128, 0, SplashKvQ4, false)
+PAGED_ATTENTION_SPLIT(attention_q4_split_kv2_g16_d128, 2, 16, 128, 0, SplashKvQ4, false, true, true)
 #undef PAGED_ATTENTION_SPLIT
 
 // Without a gate or a table, their buffers may be any of the dispatch's. _table16 also writes the out-projection's

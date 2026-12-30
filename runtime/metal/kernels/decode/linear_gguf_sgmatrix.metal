@@ -161,20 +161,42 @@ inline void accumulate(device const bfloat *table, device const float *sums, dev
   load(cur);
   for (uint u = u0; u < u1; ++u) {
     // Each coefficient is decoded once, and every source load is issued before the first decode waits for one.
-    constexpr uint I = (NC * S::J + 31) / 32;
-    CoefSource<F> src[I];
+    if constexpr (!F::ScaleInChunk && F::MetaGroups == 2 * S::UnitSpans && S::J % 2 == 0 &&
+                  metal::is_same<typename F::Meta, uint4>::value) {
+      const uint col = lane & (NC - 1u);
+      const bool hi = lane >= NC;
+      const uint meta_units = groups / F::MetaGroups;
+      uint4 m = uint4(0);
+      if (!hi) {
+        const ulong off = ((ulong(plane_tile) * meta_units + u) * QUANT_TILE_ROWS + plane_row + col) * F::MetaBytes;
+        m = F::loadMeta(meta + off);
+      }
+      const uint4 shuf(simd_shuffle_xor(m.x, NC), simd_shuffle_xor(m.y, NC),
+                       simd_shuffle_xor(m.z, NC), simd_shuffle_xor(m.w, NC));
+      m = hi ? shuf : m;
+      simdgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
-    for (uint i = 0; i < I; ++i) {
-      const uint e = lane + 32 * i;
-      if (e < NC * S::J) src[i] = coefficient_source<F>(w0, w1, meta, plane_tile, groups, plane_row + e % NC, u, e / NC);
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint k = 0; k < S::J / 2; ++k) {
+        const uint j = 2u * k + (hi ? 1u : 0u);
+        cu[j * NC + col] = coefficient<F>(CoefSource<F>{m, {}}, u, j);
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+      constexpr uint I = (NC * S::J + 31) / 32;
+      CoefSource<F> src[I];
 #pragma unroll
-    for (uint i = 0; i < I; ++i) {
-      const uint e = lane + 32 * i;
-      if (e < NC * S::J) cu[e] = coefficient<F>(src[i], u, e / NC);
+      for (uint i = 0; i < I; ++i) {
+        const uint e = lane + 32 * i;
+        if (e < NC * S::J) src[i] = coefficient_source<F>(w0, w1, meta, plane_tile, groups, plane_row + e % NC, u, e / NC);
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+      for (uint i = 0; i < I; ++i) {
+        const uint e = lane + 32 * i;
+        if (e < NC * S::J) cu[e] = coefficient<F>(src[i], u, e / NC);
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
     for (uint us = 0; us < S::UnitSpans; ++us) {
       const bool more = us + 1 < S::UnitSpans || u + 1 < u1;

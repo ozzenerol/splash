@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal/kernels/common/activation.h"
 #include "metal/abi/PagedAttention.h"
 #include "metal/abi/VerifyTree.h"
 #include "metal/kernels/common/attention_sequence.h"
@@ -329,7 +330,8 @@ template <uint D> struct SplashQ4PageValues {
 // Its fused rows form one contiguous M x D tensor of queries. INT8 codes live in the threadgroup's own partials slot,
 // so that is written only after the last page.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim,
-          uint Window, typename CacheElement, bool Int8Queries>
+          uint Window, typename CacheElement, bool Int8Queries, bool Gated = false,
+          bool GatesAfterQueries = false>
 inline void splash_paged_attention_tile(
     device bfloat *tile_queries, device const SplashKvPage *page_table,
     SplashKvLayer kv, uint kv_head, uint committed_tokens, uint active_rows, uint splits,
@@ -337,7 +339,10 @@ inline void splash_paged_attention_tile(
     threadgroup float *scores, threadgroup bfloat *probabilities,
     threadgroup float *row_max, threadgroup float *row_sum,
     threadgroup float *previous_scale, threadgroup atomic_uint *rescale,
-    SplashAttentionTree tree, uint thread_index, threadgroup bfloat *stage) {
+    SplashAttentionTree tree, uint thread_index, threadgroup bfloat *stage,
+    device const bfloat *packed_qkv = nullptr, device bfloat *hidden = nullptr,
+    constant SplashAttentionParams *params = nullptr, uint s = 0, SplashAttentionRows rows = {},
+    uint tile_first_row = 0, bool direct_output = false) {
   constexpr ushort M = RowsPerTile * QueryHeadsPerKVHead;
   constexpr bool Packed = is_same<CacheElement, SplashKvQ4>::value;
   static_assert(Packed || splash_kv_element_per_dimension<CacheElement>());
@@ -498,6 +503,37 @@ inline void splash_paged_attention_tile(
     // already separates PV's reads of `probabilities` from the next softmax's writes.
     if constexpr (Packed)
       threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (direct_output) {
+    constexpr uint QHeads = KVHeads * QueryHeadsPerKVHead;
+    constexpr uint Width = QHeads * HeadDim;
+    constexpr uint PackedStride = QHeads * 2 * HeadDim + 2 * KVHeads * HeadDim;
+#pragma unroll
+    for (ushort index = 0; index < running.get_capacity(); ++index) {
+      if (!running_full && !running.is_valid_element(index))
+        continue;
+      const auto coordinates = running.get_multidimensional_index(index);
+      const uint dim = coordinates[0];
+      const uint fused_row = coordinates[1];
+      const uint local_row = fused_row / QueryHeadsPerKVHead;
+      if (local_row >= active_rows)
+        continue;
+      const SplashAttentionOutput place = splash_attention_output(*params, s, rows, tile_first_row + local_row);
+      if (!place.writes)
+        continue;
+      const float denominator = row_sum[fused_row];
+      bfloat element = bfloat(denominator > 0.0f ? running[index] / denominator : 0.0f);
+      const uint query_head = kv_head * QueryHeadsPerKVHead + fused_row % QueryHeadsPerKVHead;
+      if constexpr (Gated) {
+        const float gate =
+            GatesAfterQueries
+                ? float(packed_qkv[place.packed * PackedStride + (QHeads + query_head) * HeadDim + dim])
+                : float(packed_qkv[place.packed * PackedStride + query_head * 2 * HeadDim + HeadDim + dim]);
+        element = bfloat(float(element) * splash_sigmoid(gate));
+      }
+      hidden[place.output * Width + query_head * HeadDim + dim] = element;
+    }
+    return;
   }
   auto target = tensor(partials + slot * M * D, dextents<int, 2>{D, M},
                        array<int, 2>{1, D});

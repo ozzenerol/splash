@@ -283,20 +283,174 @@ inline void decode(device const bfloat *table, device const float *sums, device 
   split_release(counter, tid);
 }
 
+// Interleaved one-pass gate + up accumulation: loads input table/sums once per (span, q) and overlaps gate/up weight
+// loads with the partner's MMAs, while preserving the exact per-accumulator FMA order (bitwise identical).
+template <class F, uint L>
+inline void accumulate_gate_up(device const bfloat *table, device const float *sums, device uchar *g_w0,
+                               device uchar *g_w1, device uchar *g_meta, device uchar *u_w0, device uchar *u_w1,
+                               device uchar *u_meta, uint K, uint splits, uint2 tg, uint sg, uint lane,
+                               threadgroup const bfloat2 *lut, threadgroup Coef<F> *coefs_g,
+                               threadgroup Coef<F> *coefs_u, thread float2 (&gate_acc)[L][2],
+                               thread float2 (&up_acc)[L][2]) {
+  typedef Shape<F> S;
+  typedef Coef<F> C;
+  constexpr uint FG = 4 / S::CG;
+  const uint spans = K / GGUF_TABLE16_SPAN_INPUTS, groups = K / 32;
+  const uint units = spans / S::UnitSpans;
+  const uint u0 = tg.y * units / splits, u1 = (tg.y + 1) * units / splits;
+  const sgmatrix::Lane l = sgmatrix::lane_map(lane);
+  const uint fm = l.fm, fn = l.fn, c = fn / 2;
+  const uint base = tg.x * GGUF_TILE_COLUMNS + sg * GGUF_REGISTER_COLUMNS, plane_tile = base / QUANT_TILE_ROWS,
+             plane_row = base % QUANT_TILE_ROWS;
+  constexpr uint NC = GGUF_REGISTER_COLUMNS;
+  threadgroup C *cu_g = coefs_g + sg * NC * S::J;
+  threadgroup C *cu_u = coefs_u + sg * NC * S::J;
+
+  struct Plane0 { uchar b[F::P0]; };
+  struct Plane1 { uchar b[F::P1 ? F::P1 : 1]; };
+  device Plane0 *gg0 = reinterpret_cast<device Plane0 *>(g_w0);
+  device Plane1 *gg1 = reinterpret_cast<device Plane1 *>(g_w1);
+  device Plane0 *ug0 = reinterpret_cast<device Plane0 *>(u_w0);
+  device Plane1 *ug1 = reinterpret_cast<device Plane1 *>(u_w1);
+  uint span = u0 * S::UnitSpans;
+  uint at = (plane_tile * groups + 2 * span) * QUANT_TILE_ROWS + plane_row + fm;
+  typename F::Chunk g_cur[2][2], u_cur[2][2], g_nxt[2][2];
+  const auto load_from = [&](device Plane0 *p0, device Plane1 *p1, uint idx,
+                             thread typename F::Chunk (&ch)[2][2]) __attribute__((always_inline)) {
+#pragma unroll
+    for (uint nf = 0; nf < 2; ++nf) {
+      ch[nf][0] = F::loadChunk(p0[idx + nf * 8].b, p1[idx + nf * 8].b, c);
+      ch[nf][1] = F::loadChunk(p0[idx + nf * 8 + QUANT_TILE_ROWS].b, p1[idx + nf * 8 + QUANT_TILE_ROWS].b, c);
+    }
+  };
+  device const vec<bfloat, 8> *xt = reinterpret_cast<device const vec<bfloat, 8> *>(table);
+  device const float2 *pairs = reinterpret_cast<device const float2 *>(sums);
+  const uint tilePairs = uint(table16_sums_per_tile(K)) / 2, sums32 = uint(table16_sums32_offset(K)) / 2;
+
+#pragma unroll
+  for (uint r = 0; r < L; ++r) {
+    gate_acc[r][0] = gate_acc[r][1] = float2(0);
+    up_acc[r][0] = up_acc[r][1] = float2(0);
+  }
+  load_from(gg0, gg1, at, g_cur);
+  for (uint u = u0; u < u1; ++u) {
+    constexpr uint I = (NC * S::J + 31) / 32;
+    CoefSource<F> src[I];
+#pragma unroll
+    for (uint i = 0; i < I; ++i) {
+      const uint e = lane + 32 * i;
+      if (e < NC * S::J) src[i] = coefficient_source<F>(g_w0, g_w1, g_meta, plane_tile, groups, plane_row + e % NC, u, e / NC);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+    for (uint i = 0; i < I; ++i) {
+      const uint e = lane + 32 * i;
+      if (e < NC * S::J) cu_g[e] = coefficient<F>(src[i], u, e / NC);
+    }
+#pragma unroll
+    for (uint i = 0; i < I; ++i) {
+      const uint e = lane + 32 * i;
+      if (e < NC * S::J) src[i] = coefficient_source<F>(u_w0, u_w1, u_meta, plane_tile, groups, plane_row + e % NC, u, e / NC);
+    }
+#pragma unroll
+    for (uint i = 0; i < I; ++i) {
+      const uint e = lane + 32 * i;
+      if (e < NC * S::J) cu_u[e] = coefficient<F>(src[i], u, e / NC);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+    for (uint us = 0; us < S::UnitSpans; ++us) {
+      const bool more = us + 1 < S::UnitSpans || u + 1 < u1;
+      const uint cur_at = at;
+      at += 2 * QUANT_TILE_ROWS;
+      load_from(ug0, ug1, cur_at, u_cur);
+      if (more) load_from(gg0, gg1, at, g_nxt);
+#pragma unroll
+      for (uint q = 0; q < 2; ++q) {
+        const bool closes = ((us * 2 + q) * S::CG + S::CG) % S::MinChains == 0;
+        bfloat2 ga[2][4], ua[2][4];
+        C gcs[S::CG][2], ucs[S::CG][2];
+#pragma unroll
+        for (uint nf = 0; nf < 2; ++nf) {
+#pragma unroll
+          for (uint f = 0; f < 4; ++f) {
+            ga[nf][f] = operand<F>(g_cur[nf][q], f, lut);
+            ua[nf][f] = operand<F>(u_cur[nf][q], f, lut);
+          }
+#pragma unroll
+          for (uint h = 0; h < S::CG; ++h) {
+            const uint ci = ((us * 2 + q) * S::CG + h) / S::CPG * NC + nf * 8 + fm;
+            gcs[h][nf] = cu_g[ci];
+            ucs[h][nf] = cu_u[ci];
+          }
+        }
+#pragma unroll
+        for (uint r = 0; r < L; ++r) {
+          const vec<bfloat, 8> bq = xt[span * (GGUF_TABLE16_SPAN_VALUES / 8) + (r * K + (8 * q + fm) * 4 + c)];
+          float2 sum = float2(0), seed[S::CG];
+          if ((S::HasMin || S::Seeded) && S::CG == 1 && closes) {
+            sum = pairs[span * (GGUF_TABLE16_SPAN_SUMS / 2) + (sums32 + r * tilePairs + q * 4 + c)];
+#pragma unroll
+            for (uint t = 1; t < S::MinChains; ++t) {
+              const int earlier = int(q) - int(t);
+              sum += pairs[span * (GGUF_TABLE16_SPAN_SUMS / 2) + (sums32 + r * tilePairs + c + earlier * 4)];
+            }
+          }
+#pragma unroll
+          for (uint h = 0; h < S::CG; ++h)
+            seed[h] = !S::Seeded ? float2(0)
+                      : S::CG == 2 ? pairs[span * (GGUF_TABLE16_SPAN_SEEDS / 2) + (r * tilePairs + (2 * q + h) * 4 + c)]
+                                   : -float(kZeroPointOffset) * sum;
+#pragma unroll
+          for (uint h = 0; h < S::CG; ++h) {
+#pragma unroll
+            for (uint nf = 0; nf < 2; ++nf) {
+              float2 gdot = seed[h], udot = seed[h];
+#pragma unroll
+              for (uint f = 0; f < FG; ++f) {
+                const bfloat2 bv = reinterpret_cast<thread const bfloat2 *>(&bq)[h * FG + f];
+                sgmatrix::mma_acc<bfloat>(gdot, ga[nf][h * FG + f], bv);
+                sgmatrix::mma_acc<bfloat>(udot, ua[nf][h * FG + f], bv);
+              }
+              if constexpr (S::HasMin) {
+                gate_acc[r][nf] = fma(gdot, gcs[h][nf].x, gate_acc[r][nf]);
+                up_acc[r][nf] = fma(udot, ucs[h][nf].x, up_acc[r][nf]);
+                if (S::Seeded || closes) {
+                  const float2 mv = S::Seeded ? seed[h] : sum;
+                  gate_acc[r][nf] = fma(mv, gcs[h][nf].y, gate_acc[r][nf]);
+                  up_acc[r][nf] = fma(mv, ucs[h][nf].y, up_acc[r][nf]);
+                }
+              } else {
+                gate_acc[r][nf] = fma(gdot, float(gcs[h][nf]), gate_acc[r][nf]);
+                up_acc[r][nf] = fma(udot, float(ucs[h][nf]), up_acc[r][nf]);
+              }
+            }
+          }
+        }
+      }
+      ++span;
+      if (more) {
+#pragma unroll
+        for (uint nf = 0; nf < 2; ++nf) g_cur[nf][0] = g_nxt[nf][0], g_cur[nf][1] = g_nxt[nf][1];
+      }
+    }
+  }
+}
+
 // One-pass fused gate + up + SwiGLU: bit-for-bit identical to gate -> bf16 followed by up with GGUF_DECODE_UP_WITH_GATE.
 template <class F, uint L>
 inline void decode_gate_up(device const bfloat *table, device const float *sums, device uchar *g_w0,
                            device uchar *g_w1, device uchar *g_meta, device uchar *u_w0, device uchar *u_w1,
                            device uchar *u_meta, device bfloat *out, device coherent(device) float *partials,
                            device atomic_uint *counters, const GgufDecodeParams p, uint2 tg, uint tid, uint sg,
-                           uint lane, threadgroup const bfloat2 *lut, threadgroup Coef<F> *coefs,
-                           threadgroup uint *arrival) {
+                           uint lane, threadgroup const bfloat2 *lut, threadgroup Coef<F> *coefs_g,
+                           threadgroup Coef<F> *coefs_u, threadgroup uint *arrival) {
   const uint splits = p.splits;
   const sgmatrix::Lane l = sgmatrix::lane_map(lane);
   const uint fm = l.fm, fn = l.fn;
   float2 gate_acc[L][2], up_acc[L][2];
-  accumulate<F, L>(table, sums, g_w0, g_w1, g_meta, p.input_size, splits, tg, sg, lane, lut, coefs, gate_acc);
-  accumulate<F, L>(table, sums, u_w0, u_w1, u_meta, p.input_size, splits, tg, sg, lane, lut, coefs, up_acc);
+  accumulate_gate_up<F, L>(table, sums, g_w0, g_w1, g_meta, u_w0, u_w1, u_meta, p.input_size, splits, tg, sg, lane,
+                           lut, coefs_g, coefs_u, gate_acc, up_acc);
   const uint column0 = p.out_offset + tg.x * GGUF_TILE_COLUMNS, stride = p.out_stride;
   const auto store = [&](uint row, uint column, float g, float u) {
     out[ulong(row) * stride + column0 + column] = bfloat(float(bfloat(u)) * splash_silu(float(bfloat(g))));
@@ -372,11 +526,11 @@ constant uint kDecodeEpilogue [[function_constant(GGUF_CONSTANT_DECODE_EPILOGUE)
       uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                     \
       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {                   \
     threadgroup bfloat2 lut[F::Kind == QuantCodebook ? kQuantPairTableEntries : 1];                            \
-    threadgroup gguf_sg::Coef<F> coefs[gguf_sg::kCoefs<F>];                                                    \
+    threadgroup gguf_sg::Coef<F> coefs_g[gguf_sg::kCoefs<F>], coefs_u[gguf_sg::kCoefs<F>];                     \
     threadgroup uint arrival;                                                                                  \
     quant_pair_table<F>(lut, tid, GGUF_REGISTER_THREADS);                                                      \
     gguf_sg::decode_gate_up<F, L>(table, sums, g_w0, g_w1, g_meta, u_w0, u_w1, u_meta, out, partials,          \
-                                  counters, p, tg, tid, sg, lane, lut, coefs, &arrival);                       \
+                                  counters, p, tg, tid, sg, lane, lut, coefs_g, coefs_u, &arrival);            \
   }
 #define GGUF_SG_FORMAT(F, f) \
   GGUF_SG_KERNEL(F, f, 1) GGUF_SG_KERNEL(F, f, 2) GGUF_SG_KERNEL(F, f, 3) GGUF_SG_KERNEL(F, f, 4) \

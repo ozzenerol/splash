@@ -148,13 +148,62 @@ inline float add_norm_to_stream(device const bfloat *row_values, device const W 
   }
   return sum;
 }
+constant constexpr uint kSpanNormSGs = 16;
+constant constexpr uint kSpanNormMaxSpans = 8; // 8 * 16 * 64 = 8192 columns in registers
+
 template <class W, class Epsilon>
 inline void norm_rms_residual_row(device const bfloat *rows, device const W *weight, device float *stream,
                                   uint width, uint row, uint thread_index, uint lane, uint simd_group,
                                   threadgroup float *reductions) {
-  float r[kNormColumns];
-  static_cast<void>(add_norm_to_stream<W, Epsilon>(rows + row * width, weight, stream + row * width, width,
-                                                   thread_index, lane, simd_group, reductions, r));
+#pragma clang fp reassociate(off)
+  const uint spans = width / 64;
+  device const bfloat2 *rows2 = reinterpret_cast<device const bfloat2 *>(rows + ulong(row) * width);
+  device const vec<W, 2> *post2 = reinterpret_cast<device const vec<W, 2> *>(weight);
+  device float2 *stream2 = reinterpret_cast<device float2 *>(stream + ulong(row) * width);
+  if (spans <= kSpanNormSGs * kSpanNormMaxSpans) {
+    bfloat2 x[kSpanNormMaxSpans];
+    float sum_post = 0.0f;
+#pragma unroll
+    for (uint i = 0; i < kSpanNormMaxSpans; ++i) {
+      const uint g = simd_group + i * kSpanNormSGs;
+      if (g < spans) {
+        const uint k2 = g * 32 + lane;
+        x[i] = rows2[k2];
+        const float x0 = float(x[i].x), x1 = float(x[i].y);
+        sum_post += x0 * x0;
+        sum_post += x1 * x1;
+      }
+    }
+    const float inv_post = rms_inverse_of_sums<kSpanNormSGs, Epsilon>(sum_post, width, reductions, thread_index, lane, simd_group);
+#pragma unroll
+    for (uint i = 0; i < kSpanNormMaxSpans; ++i) {
+      const uint g = simd_group + i * kSpanNormSGs;
+      if (g < spans) {
+        const uint k2 = g * 32 + lane;
+        const float2 st = stream2[k2];
+        const vec<W, 2> wp = post2[k2];
+        stream2[k2] = float2(st.x + (float(x[i].x) * inv_post) * float(wp.x),
+                             st.y + (float(x[i].y) * inv_post) * float(wp.y));
+      }
+    }
+    return;
+  }
+  float sum_post = 0.0f;
+  for (uint g = simd_group; g < spans; g += kSpanNormSGs) {
+    const bfloat2 v = rows2[g * 32 + lane];
+    const float v0 = float(v.x), v1 = float(v.y);
+    sum_post += v0 * v0;
+    sum_post += v1 * v1;
+  }
+  const float inv_post = rms_inverse_of_sums<kSpanNormSGs, Epsilon>(sum_post, width, reductions, thread_index, lane, simd_group);
+  for (uint g = simd_group; g < spans; g += kSpanNormSGs) {
+    const uint k2 = g * 32 + lane;
+    const bfloat2 v = rows2[k2];
+    const float2 st = stream2[k2];
+    const vec<W, 2> wp = post2[k2];
+    stream2[k2] = float2(st.x + (float(v.x) * inv_post) * float(wp.x),
+                         st.y + (float(v.y) * inv_post) * float(wp.y));
+  }
 }
 #define NORM_RMS_RESIDUAL(Name, W, Epsilon) \
   kernel void Name(device const bfloat *rows [[buffer(0)]], \
@@ -162,14 +211,15 @@ inline void norm_rms_residual_row(device const bfloat *rows, device const W *wei
       constant uint &width [[buffer(3)]], uint row [[threadgroup_position_in_grid]], \
       uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], \
       uint sg [[simdgroup_index_in_threadgroup]]) { \
-    threadgroup float reductions[8]; \
+    threadgroup float reductions[kSpanNormSGs]; \
     norm_rms_residual_row<W, Epsilon>(rows, weight, stream, width, row, tid, lane, sg, reductions); \
   }
 NORM_RMS_RESIDUAL(norm_rms_residual_e8_f32, float, RmsEpsilonE8)
 #undef NORM_RMS_RESIDUAL
 
 // A sublayer's post norm onto the stream, then the next sublayer's norm of it, in one dispatch (addRmsResidualRms).
-// Widths of whole 64-column spans.
+// Widths of whole 64-column spans, run in span order across 16 simdgroups (512 threads) so Table16 writes directly
+// from registers without a mem_device barrier or row_stream re-read.
 struct NoTable {};
 template <class Table, class W, class Post, class Next>
 inline void norm_rms_residual_rms_row(device const bfloat *rows, device const W *post, device float *stream,
@@ -177,27 +227,99 @@ inline void norm_rms_residual_rms_row(device const bfloat *rows, device const W 
                                       device float *sums, uint width, uint row, uint tid, uint lane, uint sg,
                                       threadgroup float *reductions) {
 #pragma clang fp reassociate(off)
-  device float *row_stream = stream + ulong(row) * width;
-  float r[kNormColumns];
-  W w[kNormColumns];
-  const float sum = add_norm_to_stream<W, Post>(rows + ulong(row) * width, post, row_stream, width, tid, lane, sg,
-                                                reductions, r);
-  const float inverse_next = rms_inverse_of_sums<8, Next>(sum, width, reductions + 8, tid, lane, sg);
-  if constexpr (metal::is_same<Table, NoTable>::value) {
-    for (uint begin = 0; begin < width; begin += kNormChunk) {
-      if (width > kNormChunk)
-        load_norm_chunk(row_stream, width, begin, tid, r);
-      load_norm_chunk(next, width, begin, tid, w);
-      // Not shared with norm_rms_row: a common inline function would reorder that kernel's blocks.
-      for (uint i = 0; i < kNormColumns; ++i) {
-        const uint column = begin + tid + kNormThreads * i;
-        if (column < width)
-          output[row * width + column] = bfloat((r[i] * inverse_next) * float(w[i]));
+  const uint spans = width / 64;
+  device const bfloat2 *rows2 = reinterpret_cast<device const bfloat2 *>(rows + ulong(row) * width);
+  device const vec<W, 2> *post2 = reinterpret_cast<device const vec<W, 2> *>(post);
+  device float2 *stream2 = reinterpret_cast<device float2 *>(stream + ulong(row) * width);
+  device const vec<W, 2> *next2 = reinterpret_cast<device const vec<W, 2> *>(next);
+  device bfloat2 *out2 = reinterpret_cast<device bfloat2 *>(output + ulong(row) * width);
+
+  if (spans <= kSpanNormSGs * kSpanNormMaxSpans) {
+    bfloat2 x[kSpanNormMaxSpans];
+    float2 r[kSpanNormMaxSpans];
+    float sum_post = 0.0f;
+#pragma unroll
+    for (uint i = 0; i < kSpanNormMaxSpans; ++i) {
+      const uint g = sg + i * kSpanNormSGs;
+      if (g < spans) {
+        const uint k2 = g * 32 + lane;
+        x[i] = rows2[k2];
+        const float x0 = float(x[i].x), x1 = float(x[i].y);
+        sum_post += x0 * x0;
+        sum_post += x1 * x1;
       }
     }
-  } else {
-    threadgroup_barrier(mem_flags::mem_device);
-    store_norm_spans<Table>(row_stream, next, output, table, sums, inverse_next, width, row, lane, sg);
+    const float inv_post = rms_inverse_of_sums<kSpanNormSGs, Post>(sum_post, width, reductions, tid, lane, sg);
+    float sum_next = 0.0f;
+#pragma unroll
+    for (uint i = 0; i < kSpanNormMaxSpans; ++i) {
+      const uint g = sg + i * kSpanNormSGs;
+      if (g < spans) {
+        const uint k2 = g * 32 + lane;
+        const float2 st = stream2[k2];
+        const vec<W, 2> wp = post2[k2];
+        const float r0 = st.x + (float(x[i].x) * inv_post) * float(wp.x);
+        const float r1 = st.y + (float(x[i].y) * inv_post) * float(wp.y);
+        r[i] = float2(r0, r1);
+        stream2[k2] = r[i];
+        sum_next += r0 * r0;
+        sum_next += r1 * r1;
+      }
+    }
+    const float inv_next = rms_inverse_of_sums<kSpanNormSGs, Next>(sum_next, width, reductions + kSpanNormSGs, tid, lane, sg);
+#pragma unroll
+    for (uint i = 0; i < kSpanNormMaxSpans; ++i) {
+      const uint g = sg + i * kSpanNormSGs;
+      if (g < spans) {
+        const uint k2 = g * 32 + lane;
+        const vec<W, 2> wn = next2[k2];
+        const bfloat a = bfloat((r[i].x * inv_next) * float(wn.x));
+        const bfloat b = bfloat((r[i].y * inv_next) * float(wn.y));
+        out2[k2] = bfloat2(a, b);
+        if constexpr (!metal::is_same<Table, NoTable>::value) {
+          Table::write(table + ulong(row / 8) * width * 8,
+                       sums + ulong(row / 8) * Table::sums_per_tile(width),
+                       width, g, row % 8, lane, a, b);
+        }
+      }
+    }
+    return;
+  }
+
+  // Fallback for widths > 8192: streaming in span order across 16 simdgroups.
+  float sum_post = 0.0f;
+  for (uint g = sg; g < spans; g += kSpanNormSGs) {
+    const bfloat2 v = rows2[g * 32 + lane];
+    const float v0 = float(v.x), v1 = float(v.y);
+    sum_post += v0 * v0;
+    sum_post += v1 * v1;
+  }
+  const float inv_post = rms_inverse_of_sums<kSpanNormSGs, Post>(sum_post, width, reductions, tid, lane, sg);
+  float sum_next = 0.0f;
+  for (uint g = sg; g < spans; g += kSpanNormSGs) {
+    const uint k2 = g * 32 + lane;
+    const bfloat2 v = rows2[k2];
+    const float2 st = stream2[k2];
+    const vec<W, 2> wp = post2[k2];
+    const float r0 = st.x + (float(v.x) * inv_post) * float(wp.x);
+    const float r1 = st.y + (float(v.y) * inv_post) * float(wp.y);
+    stream2[k2] = float2(r0, r1);
+    sum_next += r0 * r0;
+    sum_next += r1 * r1;
+  }
+  const float inv_next = rms_inverse_of_sums<kSpanNormSGs, Next>(sum_next, width, reductions + kSpanNormSGs, tid, lane, sg);
+  for (uint g = sg; g < spans; g += kSpanNormSGs) {
+    const uint k2 = g * 32 + lane;
+    const float2 rv = stream2[k2];
+    const vec<W, 2> wn = next2[k2];
+    const bfloat a = bfloat((rv.x * inv_next) * float(wn.x));
+    const bfloat b = bfloat((rv.y * inv_next) * float(wn.y));
+    out2[k2] = bfloat2(a, b);
+    if constexpr (!metal::is_same<Table, NoTable>::value) {
+      Table::write(table + ulong(row / 8) * width * 8,
+                   sums + ulong(row / 8) * Table::sums_per_tile(width),
+                   width, g, row % 8, lane, a, b);
+    }
   }
 }
 #define NORM_RMS_RESIDUAL_RMS_ARGUMENTS(W) \
@@ -209,7 +331,7 @@ inline void norm_rms_residual_rms_row(device const bfloat *rows, device const W 
 #define NORM_RMS_RESIDUAL_RMS(Name, W, Post, Next) \
   kernel void Name(NORM_RMS_RESIDUAL_RMS_ARGUMENTS(W), constant uint &width [[buffer(5)]], \
                    NORM_RMS_RESIDUAL_RMS_THREADS) { \
-    threadgroup float reductions[16]; \
+    threadgroup float reductions[2 * kSpanNormSGs]; \
     norm_rms_residual_rms_row<NoTable, W, Post, Next>(rows, post, stream, next, output, nullptr, nullptr, width, row, \
                                                       tid, lane, sg, reductions); \
   }
@@ -217,7 +339,7 @@ inline void norm_rms_residual_rms_row(device const bfloat *rows, device const W 
   kernel void Name(NORM_RMS_RESIDUAL_RMS_ARGUMENTS(W), device bfloat *table [[buffer(5)]], \
                    device float *sums [[buffer(6)]], constant uint &width [[buffer(7)]], \
                    NORM_RMS_RESIDUAL_RMS_THREADS) { \
-    threadgroup float reductions[16]; \
+    threadgroup float reductions[2 * kSpanNormSGs]; \
     norm_rms_residual_rms_row<Table, W, Post, Next>(rows, post, stream, next, output, table, sums, width, row, tid, \
                                                     lane, sg, reductions); \
   }

@@ -686,8 +686,7 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
   }
   // The fused kernel writes bf16, so fp32 rows take a dispatch per tensor.
   if (segments.size() > 1 && plan.destination() == FloatOutput::BFloat16) {
-    SegmentOrder order;
-    for (const QuantizedSegment &s : segments) order.push_back(&s);
+    const SegmentOrder order = heaviestFirst(segments);
     metal::BufferList bindings{b.scratch.input, b.scratch.sums};
     const GgufDecodeFusedParams params = decodeFusedSegments(plan, order, bindings);
     bindings.insert(bindings.end(), {b.output, partials, counters});

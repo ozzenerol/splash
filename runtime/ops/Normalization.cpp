@@ -83,7 +83,7 @@ void Normalization::addRmsResidual(metal::CommandGraph &graph, metal::MetalBuffe
   if (rows.overlaps(stream, rowBytes, streamBytes))
     throw std::invalid_argument("a norm's stream holds bytes of the rows it normalizes");
   graph.add(normKernel("norm_rms_residual", weight, width), {std::move(rows), weight.buffer, std::move(stream)},
-            width, {rowCount, 1, 1});
+            width, {rowCount, 1, 1}, {512, 1, 1});
 }
 
 PreparedInput Normalization::addRmsResidualRms(metal::CommandGraph &graph, metal::MetalBuffer rows,
@@ -110,7 +110,7 @@ PreparedInput Normalization::addRmsResidualRms(metal::CommandGraph &graph, metal
     buffers.push_back(scratch.input);
     buffers.push_back(scratch.sums);
   }
-  graph.add(name, std::move(buffers), width, {rowCount, 1, 1});
+  graph.add(name, std::move(buffers), width, {rowCount, 1, 1}, {512, 1, 1});
   return {std::move(output), layout};
 }
 

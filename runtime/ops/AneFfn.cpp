@@ -359,6 +359,8 @@ std::string AneFfn::function(const Shape &shape, std::span<const Input> inputs, 
       gate.push_back({"wg" + index, x + "_d", shape.inputSegments[k]});
       up.push_back({"wu" + index, x + "_d", shape.inputSegments[k]});
     }
+    // Pre-multiply the 1xR token scale by 0.5 once (2 KB) instead of multiplying every full CxR gate tensor (25 MB).
+    f16("tx_half", 1, rows, "mul(x = tx_t, y = " + fp16(0.5) + ")");
     std::string intermediate;
     for (uint64_t begin = 0; begin < channels; begin += kOutputBlock) {
       const uint64_t count = std::min<uint64_t>(kOutputBlock, channels - begin);
@@ -367,8 +369,7 @@ std::string AneFfn::function(const Shape &shape, std::span<const Input> inputs, 
       project(b + "gs", gate, "sg", begin, count, channels);
       project(b + "us", up, "su", begin, count, channels);
       // silu(g) = g/2 (1 + tanh(g/2)): the ANE's sigmoid is too coarse for small pre-activations.
-      f16(b + "gt", count, rows, "mul(x = " + b + "gs, y = tx_t)");
-      f16(b + "gh", count, rows, "mul(x = " + b + "gt, y = " + fp16(0.5) + ")");
+      f16(b + "gh", count, rows, "mul(x = " + b + "gs, y = tx_half)");
       f16(b + "th", count, rows, "tanh(x = " + b + "gh)");
       f16(b + "tp", count, rows, "add(x = " + b + "th, y = " + fp16(1.0) + ")");
       f16(b + "silu", count, rows, "mul(x = " + b + "gh, y = " + b + "tp)");
@@ -389,8 +390,8 @@ std::string AneFfn::function(const Shape &shape, std::span<const Input> inputs, 
                shape.inputSegments[k]);
       f16(p + "s", channels, rows, "mul(x = " + sum(p + "m", segmentCount, channels) + ", y = s" + p + "_t)");
     }
-    f16("gt", channels, rows, "mul(x = gs, y = tx_t)");
-    f16("gh", channels, rows, "mul(x = gt, y = " + fp16(0.5) + ")");
+    f16("tx_half", 1, rows, "mul(x = tx_t, y = " + fp16(0.5) + ")");
+    f16("gh", channels, rows, "mul(x = gs, y = tx_half)");
     f16("th", channels, rows, "tanh(x = gh)");
     f16("tp", channels, rows, "add(x = th, y = " + fp16(1.0) + ")");
     f16("silu", channels, rows, "mul(x = gh, y = tp)");

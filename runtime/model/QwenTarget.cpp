@@ -713,6 +713,8 @@ private:
   }
 
   [[nodiscard]] const ops::BlockMoeWeights *moe(uint32_t) const { return nullptr; }
+  // Its FFNs are dense, so addPrefillLayers never calls this.
+  void addPrefillExperts(PrefillStep &, uint32_t) const {}
 
   void addPrefillLayerEnd(PrefillStep &step, uint32_t index) const {
     const QwenTargetPrefillBuffers &b = step.buffers;

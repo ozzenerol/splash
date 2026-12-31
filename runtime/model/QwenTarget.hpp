@@ -591,8 +591,7 @@ protected:
         });
       for (size_t run = 0, at = 0; run < runs.size(); ++run) {
         if (streams && run) ops::MoE::addResident(runs[run].graph, runs[run].ffn, *ffn, *runs[run].moe);
-        if constexpr (requires { layers.addPrefillExperts(runs[run], index); })
-          if (ffn) layers.addPrefillExperts(runs[run], index);
+        if (ffn) layers.addPrefillExperts(runs[run], index);
         for (const size_t end = joins ? ends[run] : run + 1; !split && at < end; ++at) endLayer(at, index);
       }
     }
